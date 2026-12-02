@@ -353,43 +353,71 @@ class SnapshotPublisher:
         return complete_path
 
 
-def completed_checkpoints(run_dir):
-    """Validate the producer's sealed checkpoint inventory; never infer candidates."""
+COMPLETION_IDENTITY = ("task_id", "task_hash", "bank_hash", "timeout_rule", "run_id", "train_seed")
+
+
+def read_training_completion(run_dir):
+    """Read the sealed inventory and its run identity without opening any weights."""
     run_dir = Path(run_dir).resolve()
     path = run_dir / "training_complete.json"
     if not path.is_file():
         return None
-    complete = read_json(path)
+    data = path.read_bytes()
+    complete = json.loads(data)
     if complete.get("schema_version") != "tabx-training-complete-1" or complete.get("status") != "complete":
         raise ValueError("Invalid training completion manifest")
     run = read_json(run_dir / "manifest.json")
-    for key in ("task_id", "task_hash", "bank_hash", "timeout_rule", "run_id", "train_seed"):
+    for key in COMPLETION_IDENTITY:
         if complete[key] != run[key]:
             raise ValueError(f"Training completion identity mismatch: {key}")
-    if file_sha256(run_dir / "training_summary.json") != complete["summary_sha256"]:
-        raise ValueError("Training summary checksum differs from the completion inventory")
-    entries = complete["checkpoints"]
-    steps = [entry["t_env"] for entry in entries]
+    steps = [entry["t_env"] for entry in complete["checkpoints"]]
     if not steps or steps != sorted(set(steps)) or steps[-1] != complete["final_t_env"]:
         raise ValueError("Invalid completed checkpoint step list")
+    return complete, hashlib.sha256(data).hexdigest(), run
+
+
+def sealed_snapshot_path(run_dir, entry):
+    snapshot = resolve_under(run_dir, entry["path"])
+    if snapshot != run_dir / "checkpoints" / str(entry["t_env"]):
+        raise ValueError("Completion inventory contains an unexpected checkpoint path")
+    return snapshot
+
+
+def sealed_snapshot_manifest(snapshot, entry, completion):
+    path = snapshot / "manifest.json"
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != entry["manifest_sha256"]:
+        raise ValueError(f"Completed checkpoint checksum mismatch: {path}")
+    manifest = json.loads(data)
+    for key in COMPLETION_IDENTITY:
+        if manifest[key] != completion[key]:
+            raise ValueError(f"Completed checkpoint identity mismatch: {key}")
+    for key in ("t_env", "agent_sha256", "config_sha256"):
+        if manifest[key] != entry[key]:
+            raise ValueError(f"Checkpoint metadata differs from the completion inventory: {key}")
+    return manifest
+
+
+def completed_checkpoints(run_dir):
+    """Validate the producer's sealed checkpoint inventory and all its weights."""
+    run_dir = Path(run_dir).resolve()
+    inventory = read_training_completion(run_dir)
+    if inventory is None:
+        return None
+    complete, digest, _ = inventory
+    if file_sha256(run_dir / "training_summary.json") != complete["summary_sha256"]:
+        raise ValueError("Training summary checksum differs from the completion inventory")
     snapshots = []
-    for entry in entries:
-        snapshot = resolve_under(run_dir, entry["path"])
-        if snapshot != run_dir / "checkpoints" / str(entry["t_env"]):
-            raise ValueError("Completion inventory contains an unexpected checkpoint path")
-        for filename, key in (("agent.th", "agent_sha256"), ("config.json", "config_sha256"), ("manifest.json", "manifest_sha256")):
+    for entry in complete["checkpoints"]:
+        snapshot = sealed_snapshot_path(run_dir, entry)
+        for filename, key in (("agent.th", "agent_sha256"), ("config.json", "config_sha256")):
             if file_sha256(snapshot / filename) != entry[key]:
                 raise ValueError(f"Completed checkpoint checksum mismatch: {snapshot / filename}")
-        manifest = read_json(snapshot / "manifest.json")
+        manifest = sealed_snapshot_manifest(snapshot, entry, complete)
         if "critic_sha256" in manifest and file_sha256(snapshot / "critic.th") != manifest["critic_sha256"]:
             raise ValueError(f"Completed checkpoint critic checksum mismatch: {snapshot / 'critic.th'}")
-        for key in ("task_id", "task_hash", "bank_hash", "timeout_rule", "run_id", "train_seed"):
-            if manifest[key] != run[key]:
-                raise ValueError(f"Completed checkpoint identity mismatch: {key}")
-        if manifest["t_env"] != entry["t_env"] or manifest["agent_sha256"] != entry["agent_sha256"] or manifest["config_sha256"] != entry["config_sha256"]:
-            raise ValueError("Checkpoint metadata differs from the completion inventory")
         snapshots.append(snapshot)
     actual = {p for p in (run_dir / "checkpoints").iterdir() if p.name.isdigit() and p.is_dir()}
     if actual != set(snapshots):
         raise ValueError("Published checkpoint set differs from the completion inventory")
-    return complete, file_sha256(path), snapshots
+    return complete, digest, snapshots

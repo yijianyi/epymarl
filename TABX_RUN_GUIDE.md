@@ -148,9 +148,30 @@ python scripts/collect_mappo_medium_coach_data.py \
 
 切换到新调度时用新的 `--batch-id` 启动批次，沿用原 `--demo-root` 和 `--collection-id` 可复用已采集的示范。旧批次的继续运行和 `--resume` 使用该批次绑定的源码版本。
 
-训练批次目录为 `COACH_RUN_ROOT/_batches/hp/<batch>`。其中 `COACH_REPORT.md` 和 `coach_candidates.csv` 汇总候选和胜率差，`coaches/<task>/coach_selection.json` 负责交接采集。默认纯 PPO 窗口从采样批次起点 `100000` 步开始。每组选最好的一份，以及用本 task 共同回报标尺最接近 0.5 的另一份。复核和官方 Medium 对照共用一套新环境种子。任务的 B/C/D 所有计划训练均须通过完成清单校验，才能发布教练档位。高档和半档均须取得更多胜局，半档还须落在复核 `q` 的 `0.4–0.6` 范围。每个任务可以发布零到两档。
+训练批次目录为 `COACH_RUN_ROOT/_batches/hp/<batch>`。其中 `COACH_REPORT.md` 和 `coach_candidates.csv` 汇总候选，`coaches/<task>/coach_selection.json` 的 `selected` 指定正式采集档位。默认纯 PPO 窗口从采样批次起点 `100000` 步开始。每组从初筛提名胜场最高、平均回报最高和 `q` 最接近 0.5 的权重，按权重去重后每个任务最多复核九份。初筛 `q` 无定义时仍会提名前两类。候选、随机策略和官方 Medium 对照使用同一套复核环境种子。
+
+任务的 B/C/D 所有计划训练均须通过完成清单校验。High 取复核胜局严格多于 Medium 且胜局最多的候选，并列优先取环境步数较早的权重。Half 在复核平均回报低于 High 且权重不同的候选中，取复核 `q` 最接近 0.5 的一份。`q` 用随机平均回报和已复核候选的最高平均回报归一化，分母须为正。Half 的胜率及 `q` 是否在 `0.4–0.6` 范围内会写入报告。缺随机对照或 `q` 无法计算时，High 仍可按胜局入选。
 
 正式轨迹写入 `COACH_DATA_ROOT/hp/<batch>/<task>/<选档清单哈希前缀>/<high|half>/`。各档的 `manifest.json` 保存实际回报分布与胜率。重复运行会复用通过校验的分片。采集命令追加 `--verify` 可校验整个数据清单，检查实际局数是否等于 `--episodes-per-tier`，并通过下游 `EpisodeBatch` 读取每个分片。
+
+#### 已训练批次复选
+
+在新版仓库运行下列命令。`TRAINING_CHECKOUT` 指向训练该批次时的源码目录，须包含对应的 TABX 子模块。若训练环境的 Python 不同，两条命令均可用 `--training-python` 指定其解释器。
+
+```bash
+python scripts/reselect_mappo_medium_coach.py \
+  --bank "$TASK_BANK" --root "$COACH_RUN_ROOT" --batch-id "$BATCH" --rule hp \
+  --training-checkout "$TRAINING_CHECKOUT"
+
+python scripts/collect_mappo_medium_coach_data.py \
+  --bank "$TASK_BANK" --tasks "$TASKS" --root "$COACH_RUN_ROOT" --batch-id "$BATCH" --rule hp \
+  --selection-dir "$COACH_RUN_ROOT/_batches/hp/$BATCH/reselection-v2" \
+  --training-checkout "$TRAINING_CHECKOUT" --data-root "$COACH_DATA_ROOT" --episodes-per-tier 500
+```
+
+复选会读取原始复核对局结果，并用原 `confirm_seeds` 复核新增候选。补评与轨迹生成由训练 checkout 执行。可用 `--cached-only` 仅按已有复核结果重选，清单和报告会写入 `reselection-v2-cached`，采集时将 `--selection-dir` 指向相应目录。两种方式均保留原批次的选档文件。采集入口接受 v1 和 v2 清单，按入选快照的封存记录校验引用。已有 HDF5 可用新版入口直接 `--verify`。
+
+复选缺少 Medium 的配对结果，或已有提名候选却缺少所有候选的复核结果时，该任务保留上次发布的清单，命令返回 `1`。同批证据齐备的任务仍可更新。`--tasks` 只限定本次重算范围，两份汇总始终按批次顺序从复选目录下已有的清单重建。
 
 短版可用 `--tasks 25,147`，示范和训练均用 `--episode-limit 8`，示范采 `--episodes 4`。训练额外传入 `--t-max 256 --batch-size 2 --bc-steps 2 --bc-batch-size 2 --mix-decay-steps 32 --temp-peak-step 16 --temp-end-step 64 --save-model-interval 32 --screen-episodes 4 --confirm-episodes 8`。为短版使用单独的目录和批次 ID。
 
