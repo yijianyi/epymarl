@@ -6,14 +6,15 @@ import sys
 
 from tabx_coach_collection import read_coach_selection
 from tabx_coach_runtime import add_training_runtime_options, spawn_training_eval_workers, training_runtime
-from tabx_coach_selection import (SCHEMA, CoachEvaluation, coach_eval_request, coach_eval_scope, finalize_selection,
-                                 screen_candidates, screen_snapshots, selection_path, write_coach_reports)
+from tabx_coach_selection import (LEGACY_SCREEN_Q_BASIS, RANDOM_REPORT_ERRORS, SCHEMA, CoachEvaluation, coach_eval_request,
+                                 coach_eval_scope, finalize_selection, screen_candidates, screen_snapshots, selection_path,
+                                 write_coach_reports)
 from tabx_medium_cli import REPOSITORY, positive_float, positive_int, repo_path
 from tabx_scheduler import batch_lock, task_selection
 from tabx_storage import (EvalQueue, atomic_json, read_json, read_training_completion, resolve_under,
                           safe_component, sealed_snapshot_path, simulator_identity)
 
-OUTPUT_DIR = "reselection-v2"
+OUTPUT_DIR = "reselection-v3"
 
 
 def read_screen_inventories(root, directory, batch):
@@ -51,7 +52,7 @@ def expand_candidates(selection, root, jobs, inventories):
     for item in candidates:
         key = item["group"], item["checkpoint_hash"]
         if key in existing:
-            existing[key].update(role=item["role"], q_screen=item["q_screen"])
+            existing[key].update(role=item["role"], q_screen=item["q_screen"], q_screen_basis=item["q_screen_basis"])
         else:
             existing[key] = item
     selection.update(groups=groups, candidates=list(existing.values()),
@@ -62,26 +63,40 @@ def expand_candidates(selection, root, jobs, inventories):
 def confirmation_requests(queue, selection, scope, nominations):
     reports, pending, errors = {}, {}, {}
     original_scope = coach_eval_scope(selection["batch_id"])
+    previous_scope = coach_eval_scope(selection["batch_id"], ".coach-reselect-v2-")
 
     def find(policy, existing_key, candidate=None, *, evaluate_missing):
         request = coach_eval_request(selection, original_scope, "coach_confirm", policy, candidate)
         key = queue.request_id(request)
+        error = None
         if existing_key is not None and existing_key != key:
-            raise ValueError(f"Saved confirmation request does not match the original protocol: {existing_key}")
-        report = queue.completed_result(key)
-        if report is not None:
-            reports[key] = report
-        elif not evaluate_missing:
-            errors[key] = "Original confirmation result is missing"
-        else:
+            error = f"Saved confirmation request does not match the original protocol: {existing_key}"
+            if policy != "uniform_legal":
+                raise ValueError(error)
+        for cached_scope in (original_scope, scope, previous_scope):
+            cached = dict(request, batch_id=cached_scope)
+            cached_key = queue.request_id(cached)
+            try:
+                report = queue.completed_result(cached_key)
+            except RANDOM_REPORT_ERRORS as invalid:
+                if policy != "uniform_legal":
+                    raise
+                error = str(invalid)
+                continue
+            if report is not None:
+                reports[cached_key] = report
+                return cached_key
+        if evaluate_missing:
             request["batch_id"] = scope
             key = queue.request_id(request)
             pending[key] = request
+        else:
+            errors[key] = error or "Saved confirmation result is missing"
         return key
 
     for policy in ("medium", "uniform_legal"):
         field = f"confirm_{policy}_request_id"
-        selection[field] = find(policy, selection.get(field), evaluate_missing=nominations is not None)
+        selection[field] = find(policy, selection.get(field), evaluate_missing=policy == "medium" and nominations is not None)
     for item in selection["candidates"]:
         nominated = nominations is not None and (item["group"], item["checkpoint_hash"]) in nominations
         item["confirm_request_id"] = find("coach_checkpoint", item.get("confirm_request_id"), item,
@@ -93,7 +108,7 @@ def reselect(args, root, directory, batch, tasks):
     output = directory / (f"{OUTPUT_DIR}-cached" if args.cached_only else OUTPUT_DIR)
     official = simulator_identity()
     queue = EvalQueue(root)
-    scope = coach_eval_scope(args.batch_id, ".coach-reselect-v2-")
+    scope = coach_eval_scope(args.batch_id, ".coach-reselect-v3-")
 
     def spawn(scope, log_name):
         runtime = training_runtime(args, batch) or (REPOSITORY, sys.executable)
@@ -115,6 +130,9 @@ def reselect(args, root, directory, batch, tasks):
                 if evaluation.stopping:
                     return 130
                 path, digest, selection = read_coach_selection(directory, batch, task, official)
+                screen_basis = selection["screen_reference"].setdefault("q_basis", LEGACY_SCREEN_Q_BASIS)
+                for item in selection["candidates"]:
+                    item.setdefault("q_screen_basis", screen_basis)
                 selection.update(schema_version=SCHEMA, source_selection=str(path.relative_to(root)),
                                  source_selection_sha256=digest)
                 nominations = None
@@ -126,15 +144,16 @@ def reselect(args, root, directory, batch, tasks):
                 pending.update(missing)
                 errors.update(unavailable)
                 selections[task] = selection
-            print(f"[COACH] Reusing {len(reports)} original confirmations, checking {len(pending)} supplemental requests", flush=True)
+            print(f"[COACH] Reusing {len(reports)} saved confirmations, checking {len(pending)} supplemental requests", flush=True)
             if pending:
                 evaluation.prepare()
-                confirmed, failed = evaluation.evaluate(pending.values())
+                confirmed, eval_errors = evaluation.evaluate(pending.values())
                 reports.update(confirmed)
-                errors.update(failed)
+                errors.update(eval_errors)
             if evaluation.stopping:
                 return 130
-            failed = not args.cached_only and bool(errors)
+            random_keys = {selection["confirm_uniform_legal_request_id"] for selection in selections.values()}
+            failed = not args.cached_only and bool(errors.keys() - random_keys)
             for task, selection in selections.items():
                 target = selection_path(output, task)
                 candidates = selection["candidates"]

@@ -12,26 +12,26 @@ REPOSITORY = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPOSITORY / "src"))
 
 from tabx_coach_collection import run_collection_job
-from tabx_coach_selection import MEDIUM_PARAMETERS, SCHEMA, by_half, eligible_snapshot, selection_path
+from tabx_coach_runtime import add_training_runtime_options, run_training_collection, run_training_review, training_runtime
+from tabx_coach_selection import (MEDIUM_PARAMETERS, SUPPORTED_SCHEMAS, by_wins, choose_half, coach_eval_request,
+                                 eligible_snapshot, half_quality, in_half_range, selection_path)
 from tabx_medium_cli import positive_int
-from tabx_pipeline import build_evaluation, collection_lock, configure_collection
+from tabx_pipeline import collection_lock
 from tabx_reporting import evaluation_summary, read_csv
 from tabx_storage import (
-    SEED_PROTOCOL, EvalQueue, atomic_json, code_hash, completed_checkpoints, ensure_output_contract,
+    SEED_PROTOCOL, EvalQueue, atomic_json, completed_checkpoints, ensure_output_contract,
     file_sha256, read_json, resolve_under, safe_component, validate_snapshot,
 )
 
 SKIP_TASKS = {"647", "275"}
 REVIEW_TASKS = {"651", "657"}
 IDENTITY = ("task_id", "task_hash", "bank_hash")
-EVAL_PROTOCOL = (*IDENTITY, "rule", "episode_limit", "official_tabx", "seed_protocol")
-CHECKPOINT = ("run_id", "snapshot", "checkpoint_hash", "snapshot_manifest_sha256")
 
 
 def load_selection(path, batch, task, official):
     data = path.read_bytes()
     selection = json.loads(data)
-    if selection.get("schema_version") not in ("tabx-coach-selection-1", SCHEMA):
+    if selection.get("schema_version") not in SUPPORTED_SCHEMAS:
         raise ValueError(f"Unsupported coach selection schema: {path}")
     expected = dict(batch_id=batch["batch_id"], task_id=task, rule=batch["rule"],
                     task_hash=batch["task_hashes"][task], bank_hash=batch["bank_hash"],
@@ -52,35 +52,24 @@ def load_selection(path, batch, task, official):
     return selection, hashlib.sha256(data).hexdigest()
 
 
-def review_checkpoint(args, selection, candidate=None):
-    request = {key: selection[key] for key in EVAL_PROTOCOL}
-    policy = "uniform_legal" if candidate is None else "coach_checkpoint"
-    request.update(schema_version="tabx-coach-eval-1", phase="coach_confirm",
-                   batch_id=f"{args.batch}-supplement", seeds=selection["confirm_seeds"], request_type=policy,
-                   random_policy=candidate is None, action_selection="uniform_legal" if candidate is None else "greedy")
-    if candidate is not None:
-        request.update({key: candidate[key] for key in CHECKPOINT})
+def review_checkpoint(args, selection, candidate, runtime):
+    request = coach_eval_request(selection, f"{args.batch}-supplement", "coach_confirm", "coach_checkpoint", candidate)
     request_id = EvalQueue.request_id(request)
     cache = args.data_root / "_review"
     path = cache / f"{request_id}.json"
     if not path.exists():
         with collection_lock(cache / request_id):
             if not path.exists():
-                evaluate, _, _, close = build_evaluation(request, args.root, args.bank, None)
-                try:
-                    rows = [evaluate(seed) for seed in request["seeds"]]
-                    atomic_json(path, dict(request=request, episodes=rows))
-                finally:
-                    close()
-                print(f"CPU review complete: {selection['task_id']} {request.get('snapshot', policy)}", flush=True)
+                run_training_review(runtime or (REPOSITORY, sys.executable), args, request, path)
+                print(f"CPU review complete: {selection['task_id']} {request['snapshot']}", flush=True)
     report = read_json(path)
     if report["request"] != request:
         raise ValueError(f"Cached review does not match its request: {path}")
-    return evaluation_summary(request_id, report, 0 if candidate is None else candidate["t_env"])
+    return evaluation_summary(request_id, report, candidate["t_env"])
 
 
-def add_reviews(args, selection, candidates):
-    seen = {item["checkpoint_hash"] for item in candidates}
+def add_reviews(args, selection, candidates, high, runtime):
+    seen = {item["checkpoint_hash"] for item in candidates} | {high["checkpoint_hash"]}
     for relative in sorted({item["run"] for item in selection["candidates"]}):
         run_dir = resolve_under(args.root, relative)
         run = read_json(run_dir / "manifest.json")
@@ -90,7 +79,7 @@ def add_reviews(args, selection, candidates):
         _, completion_hash, checkpoints = inventory
         by_step = {int(path.name): path for path in checkpoints}
         rows = [row for row in read_csv(run_dir / "eval_summary.csv") if row["phase"] == "screen"]
-        rows.sort(key=lambda row: (-float(row["mean_return"]), int(row["checkpoint_step"])))
+        rows.sort(key=lambda row: (float(row["mean_return"]), int(row["checkpoint_step"])))
         added = 0
         for row in rows:
             step = int(row["checkpoint_step"])
@@ -106,7 +95,7 @@ def add_reviews(args, selection, candidates):
                         run_id=run["run_id"], group=run["group"], train_seed=run["train_seed"],
                         checkpoint_hash=actor_hash, critic_sha256=manifest["critic_sha256"],
                         snapshot_manifest_sha256=file_sha256(manifest_path), training_complete_sha256=completion_hash)
-            item["confirm"] = review_checkpoint(args, selection, item)
+            item["confirm"] = review_checkpoint(args, selection, item, runtime)
             candidates.append(item)
             seen.add(actor_hash)
             added += 1
@@ -114,29 +103,27 @@ def add_reviews(args, selection, candidates):
                 break
 
 
-def supplement(args, selection):
+def supplement(args, selection, runtime=None):
     selected = selection["selected"]
-    missing_high = selected["high"] is None and args.mode != "review"
+    high = selected["high"]
+    missing_high = high is None and args.mode != "review"
     missing_half = selected["half"] is None
     if not (missing_high or missing_half):
         return
     candidates = [item for item in selection["candidates"] if item.get("confirm")]
     medium = selection["confirm_reference"]["medium"]
-    random_stats = selection["confirm_reference"]["random"]
-    if not candidates or medium is None:
+    if high is None and (not candidates or medium is None):
         for tier, missing in (("high", missing_high), ("half", missing_half)):
             if missing:
                 yield tier, None, "confirmation results are missing"
         return
 
     episodes = len(selection["confirm_seeds"])
-    stats = [item["confirm"] for item in candidates] + [medium]
-    if random_stats is not None:
-        stats.append(random_stats)
+    stats = [item["confirm"] for item in candidates]
+    stats.append(medium if high is None else high["confirm"])
     if any(item["episodes"] != episodes or not math.isfinite(item["mean_return"]) for item in stats):
         raise ValueError(f"Incompatible confirmation results for task {selection['task_id']}")
 
-    high = selected["high"]
     if high is None:
         winners = [item for item in candidates if item["confirm"]["wins"] > medium["wins"]]
         if not winners:
@@ -145,33 +132,28 @@ def supplement(args, selection):
             if missing_half:
                 yield "half", None, "no High reference"
             return
-        high = min(winners, key=lambda item: (-item["confirm"]["wins"], item["t_env"], item["run_id"]))
+        high = min(winners, key=lambda item: by_wins(item, "confirm"))
         if missing_high:
             yield "high", high, dict(rule="confirmed wins", medium=medium)
 
     if not missing_half:
         return
+    half, reference = choose_half(candidates, high)
     if args.mode == "review":
-        if random_stats is None:
-            random_stats = review_checkpoint(args, selection)
-        add_reviews(args, selection, candidates)
-    top = max(item["confirm"]["mean_return"] for item in candidates)
-    if random_stats is None or top <= random_stats["mean_return"]:
-        random_mean = None if random_stats is None else random_stats["mean_return"]
-        yield "half", None, f"q is undefined (random={random_mean}, top={top})"
-        return
-    gap = top - random_stats["mean_return"]
-    halves = [dict(item, q_confirm=(item["confirm"]["mean_return"] - random_stats["mean_return"]) / gap)
-              for item in candidates if item["checkpoint_hash"] != high["checkpoint_hash"]
-              and item["confirm"]["mean_return"] < high["confirm"]["mean_return"]]
-    if not halves:
+        if half is not None:
+            print(f"{selection['task_id']} Half is ready from existing confirmations; use collect", flush=True)
+            return
+        add_reviews(args, selection, candidates, high, runtime)
+        half, reference = choose_half(candidates, high)
+    if half is None:
         yield "half", None, "no distinct checkpoint below High in mean return"
         return
-    yield "half", min(halves, key=lambda item: by_half(item, "confirm")), dict(
-        rule="nearest q to 0.5", random=random_stats, top=top)
+    q = half_quality(half, reference)
+    yield "half", dict(half, q_confirm=q, half_in_range=in_half_range(q)), dict(
+        reference, rule="nearest to the midpoint of lowest eligible return and selected High", q_confirm=q)
 
 
-def collect(args, selection, path, selection_hash, tier, item, reference):
+def collect(args, selection, path, selection_hash, tier, item, reference, runtime):
     snapshot = resolve_under(args.root, item["snapshot"])
     run_dir = resolve_under(args.root, item["run"])
     complete_path = run_dir / "training_complete.json"
@@ -215,19 +197,24 @@ def collect(args, selection, path, selection_hash, tier, item, reference):
                     native_shape=run["native_shape"], tier_metrics=item, medium_reference=selection["confirm_reference"]["medium"])
     job = dict(snapshot=snapshot, metadata=metadata, master_seed=selection["master_seed"],
                excluded_seeds=selection["screen_seeds"] + selection["confirm_seeds"])
-    run_collection_job(args, directory / tier, job)
+    if runtime is None:
+        run_collection_job(args, directory / tier, job)
+    else:
+        run_training_collection(runtime, args, directory / tier, job)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("mode", choices=("plan", "collect", "review"),
-                        help="Preview without writing, collect from existing confirmations, or review Half for 651/657")
+                        help="Preview without writing, collect from existing confirmations, or review missing Half")
     parser.add_argument("root", type=Path, help="Coach training results root, typically COACH_ROOT/runs")
     parser.add_argument("batch", help="Existing training batch ID")
     parser.add_argument("bank", type=Path, help="Original task bank JSON")
     parser.add_argument("data_root", type=Path, help="Separate output root for supplemental data and review cache")
+    parser.add_argument("--tasks", help="Comma-separated subset of tasks; review defaults to 651,657")
     parser.add_argument("--extra-per-run", type=positive_int, default=5, help="Additional checkpoints per run in review mode")
     parser.add_argument("--episodes-per-tier", type=positive_int, default=500, help="Episodes per supplemental tier")
+    add_training_runtime_options(parser)
     args = parser.parse_args(argv)
     args.rule = "hp"
     args.threads, args.shard_episodes, args.verify = 1, 8, False
@@ -242,22 +229,24 @@ def main(argv=None):
         batch = read_json(batch_dir / "batch.json")
         if (batch["batch_id"], batch["rule"], batch["bank_hash"]) != (args.batch, args.rule, file_sha256(args.bank)):
             raise ValueError("Training batch ID, rule or task bank differs")
-        official = None
+        requested = {part.strip() for part in args.tasks.split(",")} if args.tasks is not None else None
+        tasks = [safe_component(task) for task in batch["tasks"]]
+        if requested is not None and not requested.issubset(tasks):
+            raise ValueError("Requested tasks differ from the training batch")
+        if requested is None and args.mode == "review":
+            requested = REVIEW_TASKS
+        official = runtime = None
         if args.mode != "plan":
-            if batch["source_hash"] != code_hash(REPOSITORY):
-                raise ValueError("Run collect and review with the EPyMARL source version used for training")
+            runtime = training_runtime(args, batch)
             official = ensure_output_contract(args.data_root)
-        if args.mode == "review":
-            configure_collection(args, args.data_root)
 
         ready, pending = dict(high=0, half=0), dict(high=0, half=0)
-        for task in batch["tasks"]:
-            task = safe_component(task)
-            if task in SKIP_TASKS or (args.mode == "review" and task not in REVIEW_TASKS):
+        for task in tasks:
+            if task in SKIP_TASKS or (requested is not None and task not in requested):
                 continue
             path = selection_path(batch_dir, task)
             selection, selection_hash = load_selection(path, batch, task, official)
-            for tier, item, reference in supplement(args, selection):
+            for tier, item, reference in supplement(args, selection, runtime):
                 if item is None:
                     pending[tier] += 1
                     print(f"{task} {tier.capitalize()} pending: {reference}", flush=True)
@@ -266,7 +255,7 @@ def main(argv=None):
                 q_text = "—" if q is None else f"{q:.6f}"
                 print(f"{task} {tier.capitalize()}: {item['group']} / {item['t_env']}  q={q_text}", flush=True)
                 if args.mode != "plan":
-                    collect(args, selection, path, selection_hash, tier, item, reference)
+                    collect(args, selection, path, selection_hash, tier, item, reference, runtime)
                 ready[tier] += 1
         print(f"{args.mode}: High={ready['high']}, Half={ready['half']}, "
               f"pending High={pending['high']}, pending Half={pending['half']}", flush=True)

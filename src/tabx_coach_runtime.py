@@ -34,6 +34,10 @@ def worker_environment(checkout):
                 PYTHONUNBUFFERED="1")
 
 
+def worker_args(args):
+    return {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
+
+
 def spawn_training_eval_workers(runtime, args, output, scope, log_name):
     checkout, executable = runtime
     command = [executable, str(checkout / "src/tabx_pipeline.py"), "eval-worker", "--bank", args.bank,
@@ -61,9 +65,39 @@ def run_training_collection(runtime, args, target, job):
     from tabx_storage import read_json
 
     checkout, executable = runtime
-    payload = dict(args=vars(args), target=str(target), job=dict(job, snapshot=str(job["snapshot"])))
+    payload = dict(args=worker_args(args), target=str(target), job=dict(job, snapshot=str(job["snapshot"])))
     result = subprocess.run([executable, "-c", COLLECTION_RUNNER], cwd=checkout, env=worker_environment(checkout),
                             input=json.dumps(payload), text=True)
     if result.returncode:
         raise RuntimeError(f"Training checkout collection exited with code {result.returncode}")
     return read_json(target / "manifest.json")
+
+
+REVIEW_RUNNER = """
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from tabx_pipeline import build_evaluation, configure_collection
+from tabx_storage import atomic_json
+
+payload = json.load(sys.stdin)
+args = SimpleNamespace(**payload["args"])
+request = payload["request"]
+configure_collection(args, Path(args.data_root))
+evaluate, _, _, close = build_evaluation(request, args.root, args.bank, args.tabx_root)
+try:
+    rows = [evaluate(seed) for seed in request["seeds"]]
+finally:
+    close()
+atomic_json(Path(payload["output"]), dict(request=request, episodes=rows))
+"""
+
+
+def run_training_review(runtime, args, request, output):
+    checkout, executable = runtime
+    payload = dict(args=worker_args(args), request=request, output=str(output))
+    result = subprocess.run([executable, "-c", REVIEW_RUNNER], cwd=checkout, env=worker_environment(checkout),
+                            input=json.dumps(payload), text=True)
+    if result.returncode:
+        raise RuntimeError(f"Training checkout review exited with code {result.returncode}")

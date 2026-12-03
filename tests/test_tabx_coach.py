@@ -5,10 +5,12 @@ from types import SimpleNamespace
 import pytest
 
 import tabx_coach_reselection
+import tabx_coach_selection
 from tabx_coach_collection import load_coach_tiers
 from tabx_coach_scheduler import CoachScheduler, coach_jobs
-from tabx_coach_selection import (MEDIUM_PARAMETERS, SCHEMA, SCHEMA_V1, coach_eval_request, coach_eval_scope,
-                                 confirm_selection, eligible_snapshot, pure_ppo_start, screen_candidates, selection_path)
+from tabx_coach_selection import (CONFIRM_Q_BASIS, LEGACY_SCREEN_Q_BASIS, MEDIUM_PARAMETERS, SCHEMA, SCHEMA_V1,
+                                 SUPPORTED_SCHEMAS, choose_half, coach_eval_request, coach_eval_scope, confirm_selection,
+                                 eligible_snapshot, pure_ppo_start, screen_candidates, selection_path)
 from tabx_medium_cli import parser
 from tabx_reporting import read_csv
 from tabx_storage import EvalQueue, SEED_PROTOCOL, atomic_json, file_sha256, read_json
@@ -45,17 +47,24 @@ def test_screen_nominates_wins_return_and_unused_half_with_weight_deduplication(
                     screen=stats(reward, wins)) for group, actor, step, reward, wins in values]
     groups = {group: {} for group in "BCD"}
     candidates, reference = screen_candidates(screens, groups, stats(-6, 1))
+    assert reference["low_mean_return"] == -4
     assert reference["top_mean_return"] == -2
     assert [(c["group"], c["role"], c["t_env"], c["q_screen"]) for c in candidates] == [
-        ("B", "wins", 2, 0.5), ("B", "return", 6, 1.0), ("B", "half", 4, 0.6),
-        ("C", "wins+return+half", 3, 0.75)]
+        ("B", "wins", 2, 0.0), ("B", "return", 6, 1.0), ("B", "half", 4, pytest.approx(0.2)),
+        ("C", "wins+return+half", 3, 0.5)]
     assert groups["B"]["screened_distinct_weights"] == 3
     assert groups["D"]["screened_distinct_weights"] == 0
 
-    for random in (None, stats(-2, 2)):
-        candidates, _ = screen_candidates(screens, {group: {} for group in "BCD"}, random)
-        assert [(c["group"], c["role"]) for c in candidates] == [("B", "wins"), ("B", "return"), ("C", "wins+return")]
-        assert all(c["q_screen"] is None for c in candidates)
+    for random in (None, stats(7, 2)):
+        alternate, _ = screen_candidates(screens, {group: {} for group in "BCD"}, random)
+        assert alternate == candidates
+
+    flat = [dict(item, screen=dict(item["screen"], mean_return=-4)) for item in screens]
+    candidates, reference = screen_candidates(flat, {group: {} for group in "BCD"})
+    assert reference["gap"] == 0
+    assert [(c["group"], c["role"], c["t_env"]) for c in candidates] == [
+        ("B", "wins+return", 2), ("B", "half", 4), ("C", "wins+return", 3)]
+    assert all(c["q_screen"] is None for c in candidates)
 
 
 def candidate(group, step, reward, wins, episodes=8, train_seed=1):
@@ -63,35 +72,112 @@ def candidate(group, step, reward, wins, episodes=8, train_seed=1):
                 run_id=group, confirm=stats(reward, wins, episodes))
 
 
-def test_confirmation_sorts_high_by_wins_then_step_and_allows_outside_half():
+@pytest.mark.parametrize("random", [None, stats(100, 8)])
+def test_confirmation_sorts_high_by_wins_and_uses_actual_high_as_upper_bound(random):
     candidates = [candidate("B", 32, 15, 7), candidate("C", 64, 30, 7),
                   candidate("D", 48, 40, 6), candidate("C", 16, 7, 3),
                   candidate("B", 16, 5, 1), candidate("D", 8, 99, 8, episodes=7)]
-    selected, reasons, _ = confirm_selection(candidates, stats(8, 4), stats(0, 1))
+    selected, reasons, reference = confirm_selection(candidates, stats(8, 4), random)
     assert reasons == dict(high=None, half=None)
     assert selected["high"] is candidates[0]
     assert selected["half"] is candidates[3]
-    assert selected["half"]["q_confirm"] == 7 / 40
+    assert selected["half"]["q_confirm"] == 0.2
     assert selected["half"]["half_in_range"] is False
     assert selected["half"]["medium_comparison"] == "below_medium"
     assert selected["half"]["win_rate_diff_pp"] == -12.5
     assert not candidates[-1]["collectable"]
+    assert reference["half"] == dict(low_mean_return=5, high_mean_return=15, target_mean_return=10)
+    assert reference["random"] == random
+    assert candidates[2]["q_confirm"] == 3.5
 
     same_step = [candidate("D", 32, 25, 7, train_seed=2), candidate("C", 32, 20, 7), candidates[0]]
     assert confirm_selection(same_step, stats(8, 4), stats(0, 1))[0]["high"] is candidates[0]
 
 
-@pytest.mark.parametrize("random, reason", [(None, "missing_random_confirmation"),
-                                            (stats(8, 1), "no_positive_confirm_gap"),
-                                            (stats(0, 1), "no_distinct_candidate_with_lower_return")])
-def test_confirmation_can_publish_only_high(random, reason):
-    candidates = [candidate("B", 32, 8, 7), dict(candidate("C", 16, 7, 5), confirm=None)]
-    selected, reasons, _ = confirm_selection(candidates, stats(4, 4), random)
-    assert selected["high"] is candidates[0] and selected["half"] is None
-    assert reasons == dict(high=None, half=reason)
-    selected, reasons, _ = confirm_selection(candidates, stats(4, 4), random, training_incomplete=True)
+def test_single_lower_candidate_has_zero_quality_and_identical_weights_do_not_count():
+    high = candidate("B", 32, 8, 7)
+    lower = candidate("C", 16, 4, 1)
+    duplicate = dict(candidate("D", 48, 0, 2), checkpoint_hash=high["checkpoint_hash"])
+    selected, reasons, reference = confirm_selection([high, duplicate, lower], stats(4, 4), None)
+    assert selected["half"] is lower and lower["q_confirm"] == 0
+    assert reference["half"] == dict(low_mean_return=4, high_mean_return=8, target_mean_return=6)
+    assert reasons == dict(high=None, half=None)
+
+    remaining = [high, duplicate, candidate("C", 16, 9, 1), dict(lower, confirm=None)]
+    selected, reasons, reference = confirm_selection(remaining, stats(4, 4), None)
+    assert selected == dict(high=high, half=None) and reference["half"] is None
+    assert reasons == dict(high=None, half="no_distinct_candidate_with_lower_return")
+    selected, reasons, _ = confirm_selection(remaining, stats(4, 4), None, training_incomplete=True)
     assert selected == dict(high=None, half=None)
     assert reasons == dict(high="training_incomplete", half="training_incomplete")
+
+
+def test_half_midpoint_ties_use_wins_step_seed_and_run_id():
+    high = candidate("B", 32, 10, 7)
+    low = candidate("B", 16, 0, 1)
+    later = candidate("C", 64, 4, 4)
+    seed2 = candidate("D", 48, 6, 4, train_seed=2)
+    seed1 = candidate("C", 48, 4, 4)
+    run_first = dict(candidate("D", 48, 6, 4), run_id="A")
+    more_wins = candidate("D", 80, 4, 5)
+    measured = [low, later, seed2, seed1, run_first, more_wins]
+    assert choose_half(measured, high)[0] is more_wins
+    assert choose_half(measured[:-1], high)[0] is run_first
+    assert "q_confirm" not in run_first
+
+
+@pytest.mark.parametrize("bad_phase, read_error", [("coach_screen", None), ("coach_confirm", None),
+                                                  (None, RuntimeError), (None, AttributeError)])
+def test_training_selection_attempts_random_last_and_ignores_its_failure(tmp_path, monkeypatch, bad_phase, read_error):
+    official = dict(layout_version="layout", simulator_contract="contract",
+                    parameter_json_sha256={MEDIUM_PARAMETERS: "medium"})
+    monkeypatch.setattr(tabx_coach_selection, "simulator_identity", lambda: official)
+    groups = {group: dict(distinct_eligible_weights=2, failed_screens=0, incomplete_runs=[]) for group in "BCD"}
+    screens = [dict(candidate("B", step, mean, wins), task_id="25", snapshot=f"checkpoints/{step}",
+                    snapshot_manifest_sha256=f"manifest-{step}", screen=stats(mean, wins))
+               for step, mean, wins in [(32, 8, 2), (48, 4, 1)]]
+    monkeypatch.setattr(tabx_coach_selection, "screen_snapshots", lambda *args: (screens, groups))
+    scheduler = SimpleNamespace(queue=EvalQueue(tmp_path), root=tmp_path, directory=tmp_path, jobs=[], inventories={},
+                                args=SimpleNamespace(resume=False, poll_seconds=0.01), spawn_eval_workers=None,
+                                config=dict(tabx_master_seed=0, tabx_screen_episodes=2, env_args=dict(max_episode_steps=8)),
+                                manifest=dict(rule="hp", batch_id="coach", tasks=["25"], bank_hash="bank",
+                                              task_hashes={"25": "task"}, identity=dict(confirm_episodes=2)))
+    calls = []
+
+    def evaluate(self, requests):
+        requests = list(requests)
+        calls.append([request["request_type"] for request in requests])
+        if len(calls) == 2 and read_error is not None:
+            raise read_error("random worker failed")
+        reports = {}
+        for request in requests:
+            is_high = request.get("snapshot") == "checkpoints/32"
+            rows = [dict(seed=seed, is_win=int(is_high or index == 0), end_reason=2, return_value=8 if is_high else 4)
+                    for index, seed in enumerate(request["seeds"])]
+            if request["request_type"] == "uniform_legal" and request["phase"] == bad_phase:
+                del rows[0]["return_value"]
+            reports[self.queue.request_id(request)] = dict(request=request, episodes=rows)
+        return reports, {}
+
+    monkeypatch.setattr(tabx_coach_selection.CoachEvaluation, "evaluate", evaluate)
+    assert tabx_coach_selection.select_coaches(scheduler) == 0
+    assert calls == [["medium", "coach_checkpoint", "coach_checkpoint"], ["uniform_legal", "uniform_legal"]]
+    selection = read_json(selection_path(tmp_path, "25"))
+    assert selection["schema_version"] == SCHEMA and all(selection["selected"].values())
+    screen = selection["screen_reference"]
+    confirm = selection["confirm_reference"]
+    errors = selection["evaluation_errors"]
+    if read_error is not None:
+        assert screen["random"] is None and confirm["random"] is None
+        assert set(errors.values()) == {"random worker failed"} and len(errors) == 2
+    else:
+        screen_failed = bad_phase == "coach_screen"
+        assert (screen["random"] is None) == screen_failed
+        assert (confirm["random"] is None) != screen_failed
+        bad_key = screen["random_request_id"] if screen_failed else selection["confirm_uniform_legal_request_id"]
+        assert errors == {bad_key: "Invalid random report (KeyError): 'return_value'"}
+    assert ("missing_screen_random" in selection["screen_diagnostics"]) == (screen["random"] is None)
+    assert ("missing_confirm_random" in selection["confirm_diagnostics"]) == (confirm["random"] is None)
 
 
 @pytest.fixture
@@ -133,7 +219,7 @@ def sealed_coach(tmp_path):
     return SimpleNamespace(selection=selection, load=load, path=path, snapshot=snapshot)
 
 
-@pytest.mark.parametrize("schema", [SCHEMA_V1, SCHEMA])
+@pytest.mark.parametrize("schema", SUPPORTED_SCHEMAS)
 def test_collection_reads_only_selected_from_v1_and_v2(sealed_coach, schema):
     sealed_coach.selection["schema_version"] = schema
     path, _, jobs, reasons = sealed_coach.load()
@@ -173,7 +259,7 @@ def reselection_batch(tmp_path, monkeypatch):
     tasks = ["23", "25"]
     root = tmp_path / "runs"
     directory = root / "_batches/hp/coach"
-    output = directory / "reselection-v2-cached"
+    output = directory / "reselection-v3-cached"
     batch = dict(batch_id="coach", rule="hp", bank_hash="bank", tasks=tasks, task_hashes={task: task for task in tasks},
                  training_config=dict(env_args=dict(max_episode_steps=8)))
     args = SimpleNamespace(cached_only=True, batch_id="coach", rule="hp", poll_seconds=0.01)
@@ -228,7 +314,8 @@ def reselection_batch(tmp_path, monkeypatch):
         path = reports[task, name][0]
         path.rename(path.with_suffix(".hidden"))
 
-    return SimpleNamespace(output=output, run=run, save_report=save_report, remove_report=remove_report)
+    return SimpleNamespace(output=output, run=run, save_report=save_report, remove_report=remove_report, queue=queue,
+                           report_paths={key: path for key, (path, _) in reports.items()})
 
 
 @pytest.mark.parametrize("missing, reason", [(("medium",), "missing_medium_confirmation"),
@@ -254,10 +341,14 @@ def test_reselection_subset_and_mixed_outcome_rebuild_batch_reports(reselection_
     batch = reselection_batch
 
     def assert_batch_reports():
-        lines = (batch.output / "COACH_REPORT.md").read_text().splitlines()
+        markdown = (batch.output / "COACH_REPORT.md").read_text()
+        lines = markdown.splitlines()
         assert [line for line in lines if line.startswith("## Task ")] == ["## Task 23", "## Task 25"]
+        assert "Legacy screen q" in markdown and "The Half target" in markdown
         rows = read_csv(batch.output / "coach_candidates.csv")
         assert [row["task_id"] for row in rows] == ["23", "23", "25", "25"]
+        assert all(row["q_screen_basis"] == LEGACY_SCREEN_Q_BASIS and row["q_confirm_basis"] == CONFIRM_Q_BASIS
+                   and float(row["half_low_mean_return"]) == 4 for row in rows)
 
     assert batch.run("25", "23") == 0
     assert_batch_reports()
@@ -280,6 +371,7 @@ def test_reselection_subset_and_mixed_outcome_rebuild_batch_reports(reselection_
 def test_reselection_checks_evidence_after_supplemental_evaluation(reselection_batch, monkeypatch):
     batch = reselection_batch
     batch.remove_report("25", "medium")
+    batch.remove_report("25", "uniform_legal")
     monkeypatch.setattr(tabx_coach_reselection, "read_screen_inventories", lambda *args: ([], {}))
     monkeypatch.setattr(tabx_coach_reselection, "expand_candidates", lambda *args: set())
 
@@ -292,11 +384,12 @@ def test_reselection_checks_evidence_after_supplemental_evaluation(reselection_b
 
     monkeypatch.setattr(tabx_coach_reselection.CoachEvaluation, "evaluate", evaluate)
     assert batch.run("25", cached_only=False) == 0
-    updated = read_json(selection_path(batch.output.with_name("reselection-v2"), "25"))
+    updated = read_json(selection_path(batch.output.with_name("reselection-v3"), "25"))
     assert all(updated["selected"].values())
+    assert updated["confirm_diagnostics"] == ["missing_confirm_random"]
 
 
-def test_reselection_publishes_high_without_random_and_empty_when_no_winner(reselection_batch):
+def test_reselection_publishes_both_without_random_and_empty_when_no_winner(reselection_batch):
     batch = reselection_batch
     assert batch.run() == 0
     batch.save_report("23", "best", 8, 1)
@@ -305,8 +398,68 @@ def test_reselection_publishes_high_without_random_and_empty_when_no_winner(rese
     first, second = (read_json(selection_path(batch.output, task)) for task in ("23", "25"))
     assert first["selected"] == dict(high=None, half=None)
     assert first["missing_reasons"]["high"] == "no_candidate_above_medium"
-    assert second["selected"]["high"] is not None and second["selected"]["half"] is None
-    assert second["missing_reasons"] == dict(high=None, half="missing_random_confirmation")
+    assert all(second["selected"].values())
+    assert second["missing_reasons"] == dict(high=None, half=None)
+    assert second["confirm_diagnostics"] == ["missing_confirm_random"]
+
+
+@pytest.mark.parametrize("damage", ["missing_return", "null", "list", "wrong_return_type"])
+def test_cached_reselection_ignores_malformed_random_report(reselection_batch, damage):
+    batch = reselection_batch
+    assert batch.run("25") == 0
+    published = selection_path(batch.output, "25")
+    clean = read_json(published)
+    path = batch.report_paths["25", "uniform_legal"]
+    report = read_json(path)
+    if damage == "missing_return":
+        del report["episodes"][0]["return_value"]
+    elif damage == "null":
+        report = None
+    elif damage == "list":
+        report = []
+    else:
+        report["episodes"][0]["return_value"] = []
+    atomic_json(path, report)
+
+    assert batch.run("25") == 0
+    updated = read_json(published)
+    assert updated["selected"] == clean["selected"] and all(updated["selected"].values())
+    assert updated["confirm_reference"]["random"] is None
+    assert updated["confirm_diagnostics"] == ["missing_confirm_random"]
+    assert updated["screen_reference"]["random"] == clean["screen_reference"]["random"]
+    assert path.stem in updated["evaluation_errors"]
+    if damage == "missing_return":
+        assert updated["evaluation_errors"][path.stem] == "Invalid random report (KeyError): 'return_value'"
+
+
+def test_cached_reselection_tries_other_random_cache_after_read_error(reselection_batch):
+    batch = reselection_batch
+    path = batch.report_paths["25", "uniform_legal"]
+    report = read_json(path)
+    report["request"]["batch_id"] = coach_eval_scope("coach", ".coach-reselect-v2-")
+    fallback = batch.queue.enqueue(report["request"])
+    atomic_json(batch.queue.result_path(fallback), report)
+    atomic_json(path, None)
+
+    assert batch.run("25") == 0
+    published = read_json(selection_path(batch.output, "25"))
+    assert published["confirm_reference"]["random"]["request_id"] == fallback
+    assert published["evaluation_errors"] == {}
+
+
+@pytest.mark.parametrize("required", ["medium", "best"])
+def test_cached_reselection_keeps_required_summaries_strict(reselection_batch, required):
+    batch = reselection_batch
+    assert batch.run("25") == 0
+    published = selection_path(batch.output, "25")
+    original = published.read_bytes()
+    path = batch.report_paths["25", required]
+    report = read_json(path)
+    del report["episodes"][0]["return_value"]
+    atomic_json(path, report)
+    with pytest.raises(KeyError, match="return_value"):
+        batch.run("25")
+    assert published.read_bytes() == original
 
 
 class TrainingProcess:
