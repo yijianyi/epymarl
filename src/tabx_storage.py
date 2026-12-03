@@ -153,7 +153,7 @@ def provenance():
                                                        "envs": str(root / "src/envs/__init__.py")})
 
 
-def validate_snapshot(path, task_manifest, rule, *, check_runtime=True):
+def validate_snapshot(path, task_manifest, rule, *, check_runtime=True, check_epymarl_source=True):
     path = Path(path)
     manifest = read_json(path / "manifest.json")
     if manifest.get("simulator_contract") != SIMULATOR_CONTRACT or manifest.get("layout_version") != LAYOUT_VERSION:
@@ -169,15 +169,21 @@ def validate_snapshot(path, task_manifest, rule, *, check_runtime=True):
     if "critic_sha256" in manifest and file_sha256(path / "critic.th") != manifest["critic_sha256"]:
         raise ValueError("Snapshot critic SHA-256 mismatch")
     if check_runtime:
-        current = provenance()
-        for library in ("epymarl", "tabx"):
-            if manifest["provenance"][library]["source_hash"] != current[library]["source_hash"]:
-                raise ValueError(f"{library} source differs from the snapshot")
+        recorded = manifest["provenance"]
+        if check_epymarl_source:
+            current = provenance()
+            if recorded["epymarl"]["source_hash"] != current["epymarl"]["source_hash"]:
+                raise ValueError("epymarl source differs from the snapshot")
+            tabx, versions = current["tabx"], current["versions"]
+        else:
+            tabx, versions = simulator_identity(), runtime_versions()
+        if recorded["tabx"]["source_hash"] != tabx["source_hash"]:
+            raise ValueError("tabx source differs from the snapshot")
         for key in ("repository_url", "submodule_commit", "parameter_json_sha256", "outcome_definition"):
-            if manifest["provenance"]["tabx"].get(key) != current["tabx"][key]:
+            if recorded["tabx"].get(key) != tabx[key]:
                 raise ValueError(f"Official TABX provenance differs from snapshot: {key}")
         for library in ("jax", "jaxlib", "torch"):
-            saved, local = manifest["provenance"]["versions"][library], current["versions"][library]
+            saved, local = recorded["versions"][library], versions[library]
             if str(saved).split("+")[0] != str(local).split("+")[0]:
                 raise ValueError(f"{library} version differs from the snapshot: {saved} vs {local}")
     return manifest

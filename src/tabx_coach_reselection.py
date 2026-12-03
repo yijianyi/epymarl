@@ -111,7 +111,7 @@ def reselect(args, root, directory, batch, tasks):
     scope = coach_eval_scope(args.batch_id, ".coach-reselect-v3-")
 
     def spawn(scope, log_name):
-        runtime = training_runtime(args, batch) or (REPOSITORY, sys.executable)
+        runtime = training_runtime(args) or (REPOSITORY, sys.executable)
         return spawn_training_eval_workers(runtime, args, output, scope, log_name)
 
     evaluation = CoachEvaluation(queue, args.rule, scope, output, spawn,

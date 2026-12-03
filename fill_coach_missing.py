@@ -237,7 +237,7 @@ def main(argv=None):
             requested = REVIEW_TASKS
         official = runtime = None
         if args.mode != "plan":
-            runtime = training_runtime(args, batch)
+            runtime = training_runtime(args)
             official = ensure_output_contract(args.data_root)
 
         ready, pending = dict(high=0, half=0), dict(high=0, half=0)

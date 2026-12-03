@@ -35,7 +35,7 @@ def configure_cpu(threads=1, affinity=None):
         os.sched_setaffinity(0, cores)
 
 
-def build_rollout(snapshot, bank, rule, tabx_root=None, random_policy=False):
+def build_rollout(snapshot, bank, rule, tabx_root=None, random_policy=False, *, check_epymarl_source=True):
     import numpy as np
     import torch
     from components.batch_schema import build_batch_schema
@@ -55,7 +55,7 @@ def build_rollout(snapshot, bank, rule, tabx_root=None, random_policy=False):
     import_tabx(tabx_root)
     task, task_manifest = load_task(bank, config["env_args"]["key"])
     task_manifest.update(TABXLayout(*validate_task_structure(task)).metadata())
-    validate_snapshot(snapshot, task_manifest, rule)
+    validate_snapshot(snapshot, task_manifest, rule, check_epymarl_source=check_epymarl_source)
     config.update(device="cpu", use_cuda=False, batch_size_run=1, render=False,
                   evaluation_epsilon=0.0, test_greedy=True, test_nepisode=10**9)
     config["env_args"].update(task_bank=str(bank), tabx_root=tabx_root,
@@ -127,12 +127,14 @@ def build_evaluation(request, root, bank, tabx_root):
                                   ("run_id", "run_id"), ("rule", "timeout_rule")):
         if request[field] != manifest[snapshot_field]:
             raise ValueError(f"Request/snapshot mismatch: {field}")
-    if request.get("request_type") == "coach_checkpoint":
+    is_coach_checkpoint = request.get("request_type") == "coach_checkpoint"
+    if is_coach_checkpoint:
         if request["snapshot_manifest_sha256"] != file_sha256(manifest_path):
             raise ValueError("Coach evaluation snapshot manifest checksum mismatch")
         if request["episode_limit"] != read_json(snapshot / "config.json")["env_args"]["max_episode_steps"]:
             raise ValueError("Coach evaluation episode limit differs from the checkpoint")
-    runner = build_rollout(snapshot, bank, request["rule"], tabx_root, request["random_policy"])
+    runner = build_rollout(snapshot, bank, request["rule"], tabx_root, request["random_policy"],
+                           check_epymarl_source=not is_coach_checkpoint)
     return lambda seed: rollout(runner, seed), runner.get_env_info(), runner.env.get_layout_info(), runner.close_env
 
 
@@ -331,7 +333,7 @@ def load_tiers(root, path, rule):
     return tiers, run_dir
 
 
-def collect_tier(args, target, metadata, snapshot, desired, *, outcome_metrics=False):
+def collect_tier(args, target, metadata, snapshot, desired, *, outcome_metrics=False, check_epymarl_source=True):
     from tabx_dataset import EpisodeRecorder, verify_shard, write_shard
     from tabx_storage import atomic_json, file_sha256, read_json
     import hashlib
@@ -363,7 +365,8 @@ def collect_tier(args, target, metadata, snapshot, desired, *, outcome_metrics=F
         steps = 0
         try:
             if missing:
-                runner = build_rollout(snapshot, args.bank, args.rule, args.tabx_root)
+                runner = build_rollout(snapshot, args.bank, args.rule, args.tabx_root,
+                                       check_epymarl_source=check_epymarl_source)
                 metadata["episode_limit"] = runner.episode_limit
             for start in range(0, len(missing), args.shard_episodes):
                 episodes = []

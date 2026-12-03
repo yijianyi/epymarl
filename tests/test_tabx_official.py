@@ -142,8 +142,8 @@ def test_advanced_output_root_is_rejected_without_changing_manifest(tmp_path):
     assert marker.read_bytes() == before
 
 
-def test_parameter_json_drift_rejects_a_snapshot(monkeypatch, tmp_path):
-    import tabx_storage
+@pytest.fixture
+def recorded_snapshot(tmp_path):
     provenance = dict(epymarl=dict(source_hash="same"), tabx={**simulator_identity(), "source_hash": "same"},
                       versions={name: "1.0" for name in ("jax", "jaxlib", "torch")})
     identity = dict(task_id="23", task_hash="task", bank_hash="bank")
@@ -152,11 +152,39 @@ def test_parameter_json_drift_rejects_a_snapshot(monkeypatch, tmp_path):
     atomic_json(tmp_path / "manifest.json", dict(identity, timeout_rule="hp", simulator_contract=SIMULATOR_CONTRACT,
                 layout_version=LAYOUT_VERSION, agent_sha256=file_sha256(tmp_path / "agent.th"),
                 config_sha256=file_sha256(tmp_path / "config.json"), provenance=provenance))
+    return identity, provenance
+
+
+@pytest.mark.parametrize("check_epymarl_source", [True, False])
+def test_parameter_json_drift_rejects_a_snapshot(monkeypatch, tmp_path, recorded_snapshot, check_epymarl_source):
+    import tabx_storage
+
+    identity, provenance = recorded_snapshot
     current = deepcopy(provenance)
     current["tabx"]["parameter_json_sha256"] = {"changed.json": "different"}
     monkeypatch.setattr(tabx_storage, "provenance", lambda: current)
+    monkeypatch.setattr(tabx_storage, "simulator_identity", lambda: current["tabx"])
+    monkeypatch.setattr(tabx_storage, "runtime_versions", lambda: current["versions"])
     with pytest.raises(ValueError, match="parameter_json_sha256"):
+        tabx_storage.validate_snapshot(tmp_path, identity, "hp", check_epymarl_source=check_epymarl_source)
+
+
+def test_snapshot_can_skip_epymarl_source_check_and_still_checks_weights(monkeypatch, tmp_path, recorded_snapshot):
+    import tabx_storage
+
+    identity, provenance = recorded_snapshot
+    monkeypatch.setattr(tabx_storage, "code_hash", lambda *args: "new source")
+    monkeypatch.setattr(tabx_storage, "simulator_identity", lambda: provenance["tabx"])
+    monkeypatch.setattr(tabx_storage, "runtime_versions", lambda: provenance["versions"])
+    with pytest.raises(ValueError, match="epymarl source differs"):
         tabx_storage.validate_snapshot(tmp_path, identity, "hp")
+
+    monkeypatch.setattr(tabx_storage, "code_hash", lambda *args: pytest.fail("Unexpected EPyMARL source scan"))
+    tabx_storage.validate_snapshot(tmp_path, identity, "hp", check_epymarl_source=False)
+
+    (tmp_path / "agent.th").write_bytes(b"corrupted weights")
+    with pytest.raises(ValueError, match="agent SHA-256 mismatch"):
+        tabx_storage.validate_snapshot(tmp_path, identity, "hp", check_epymarl_source=False)
 
 
 @pytest.mark.parametrize("rule,win", [("hp", True), ("loss", False)])

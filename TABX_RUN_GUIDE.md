@@ -156,20 +156,19 @@ python scripts/collect_mappo_medium_coach_data.py \
 
 #### 已训练批次复选
 
-在新版仓库运行下列命令。`TRAINING_CHECKOUT` 指向训练该批次时的源码目录，须包含对应的 TABX 子模块。若训练环境的 Python 不同，两条命令均可用 `--training-python` 指定其解释器。
+在新版仓库运行下列命令。Coach 补评和采集默认用当前仓库和 Python 加载旧权重，仍验证权重完整性、任务布局、超时规则、官方 TABX 参数和依赖版本。需要切换时可用 `--training-checkout` 指定包含 TABX 子模块的 checkout，或用 `--training-python` 指定解释器。训练续跑继续校验批次的源码指纹。修改回报、动作映射或终局语义时，应同步更新对应的 TABX 兼容版本。
 
 ```bash
 python scripts/reselect_mappo_medium_coach.py \
-  --bank "$TASK_BANK" --root "$COACH_RUN_ROOT" --batch-id "$BATCH" --rule hp \
-  --training-checkout "$TRAINING_CHECKOUT"
+  --bank "$TASK_BANK" --root "$COACH_RUN_ROOT" --batch-id "$BATCH" --rule hp
 
 python scripts/collect_mappo_medium_coach_data.py \
   --bank "$TASK_BANK" --tasks "$TASKS" --root "$COACH_RUN_ROOT" --batch-id "$BATCH" --rule hp \
   --selection-dir "$COACH_RUN_ROOT/_batches/hp/$BATCH/reselection-v3" \
-  --training-checkout "$TRAINING_CHECKOUT" --data-root "$COACH_DATA_ROOT" --episodes-per-tier 500
+  --data-root "$COACH_DATA_ROOT" --episodes-per-tier 500
 ```
 
-复选会读取已有复核对局结果，并用原 `confirm_seeds` 补评缺失的 Medium 和新增候选。补评与轨迹生成由训练 checkout 执行。可用 `--cached-only` 仅按已有复核结果重选，清单和报告会写入 `reselection-v3-cached`，采集时将 `--selection-dir` 指向相应目录。报告会标注沿用旧口径的初筛 `q_screen`。两种方式均保留原批次的选档文件。采集入口接受 v1、v2 和 v3 清单，按入选快照的封存记录校验引用。已有 HDF5 可用新版入口直接 `--verify`。
+复选会读取已有复核对局结果，并用原 `confirm_seeds` 补评缺失的 Medium 和新增候选。可用 `--cached-only` 仅按已有复核结果重选，清单和报告会写入 `reselection-v3-cached`，采集时将 `--selection-dir` 指向相应目录。报告会标注沿用旧口径的初筛 `q_screen`。两种方式均保留原批次的选档文件。采集入口接受 v1、v2 和 v3 清单，按入选快照的封存记录校验引用。已有 HDF5 可用新版入口直接 `--verify`。
 
 复选缺少 Medium 的配对结果，或已有提名候选却缺少所有候选的复核结果时，该任务保留上次发布的清单，命令返回 `1`。同批证据齐备的任务仍可更新。`--tasks` 只限定本次重算范围，两份汇总始终按批次顺序从复选目录下已有的清单重建。
 
@@ -180,8 +179,7 @@ python scripts/collect_mappo_medium_coach_data.py \
 ```bash
 fill_args=("$COACH_RUN_ROOT" "$BATCH" "$TASK_BANK" "$COACH_ROOT/data-supplement")
 python fill_coach_missing.py plan "${fill_args[@]}" --tasks 651,657
-python fill_coach_missing.py collect "${fill_args[@]}" --tasks 651,657 \
-  --episodes-per-tier 500 --training-checkout "$TRAINING_CHECKOUT"
+python fill_coach_missing.py collect "${fill_args[@]}" --tasks 651,657 --episodes-per-tier 500
 ```
 
 补评时将模式改为 `review`，把 `--tasks` 设为待补评任务，并用 `--extra-per-run` 控制每个 run 的复核数量。补采 Half 的 `selection.json` 保存实际回报上下界、中点和 `q_confirm`。

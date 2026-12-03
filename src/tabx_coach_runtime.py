@@ -1,4 +1,4 @@
-"""Run rollout-dependent work in the checkout that produced its checkpoints."""
+"""Run Coach rollouts in an optionally selected checkout and Python environment."""
 import json
 import os
 from pathlib import Path
@@ -8,21 +8,19 @@ import sys
 
 from tabx_medium_cli import REPOSITORY, repo_path
 from tabx_scheduler import process_identity
-from tabx_storage import code_hash
 
 
 def add_training_runtime_options(parser):
-    parser.add_argument("--training-checkout", type=repo_path, help="EPyMARL checkout used to train the checkpoint")
-    parser.add_argument("--training-python", help="Python executable for the training checkout")
+    parser.add_argument("--training-checkout", type=repo_path, help="Alternate EPyMARL checkout for Coach rollouts")
+    parser.add_argument("--training-python", help="Alternate Python executable for Coach rollouts")
 
 
-def training_runtime(args, batch):
-    expected = batch["source_hash"]
-    if not args.training_checkout and not args.training_python and code_hash(REPOSITORY) == expected:
+def training_runtime(args):
+    if not args.training_checkout and not args.training_python:
         return None
     checkout = Path(args.training_checkout or REPOSITORY)
-    if code_hash(checkout) != expected:
-        raise ValueError("Pass --training-checkout pointing to the EPyMARL source version used for training")
+    if not (checkout / "src" / "tabx_pipeline.py").is_file():
+        raise ValueError(f"Invalid EPyMARL checkout: {checkout}")
     executable = shutil.which(os.path.expanduser(args.training_python or sys.executable))
     if executable is None:
         raise ValueError(f"Training Python executable not found: {args.training_python}")

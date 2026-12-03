@@ -1,5 +1,6 @@
 """Regression tests for ordered B/C/D admission and paired coach selection."""
 import os
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 import tabx_coach_reselection
 import tabx_coach_selection
 from tabx_coach_collection import load_coach_tiers
+from tabx_coach_runtime import REPOSITORY, training_runtime
 from tabx_coach_scheduler import CoachScheduler, coach_jobs
 from tabx_coach_selection import (CONFIRM_Q_BASIS, LEGACY_SCREEN_Q_BASIS, MEDIUM_PARAMETERS, SCHEMA, SCHEMA_V1,
                                  SUPPORTED_SCHEMAS, choose_half, coach_eval_request, coach_eval_scope, confirm_selection,
@@ -34,6 +36,20 @@ def test_coach_defaults_and_common_window():
     assert not eligible_snapshot(dict(pure, learner_updates=0), 100_000)
     assert not eligible_snapshot(dict(pure, teacher_probability=0.001), 100_000)
     assert not eligible_snapshot(dict(pure, policy_temperature=1.001), 100_000)
+
+
+def test_coach_training_runtime_defaults_and_overrides(tmp_path):
+    assert training_runtime(SimpleNamespace(training_checkout=None, training_python=None)) is None
+    assert training_runtime(SimpleNamespace(training_checkout=None, training_python=sys.executable)) == (
+        REPOSITORY, sys.executable
+    )
+
+    args = SimpleNamespace(training_checkout=tmp_path, training_python=None)
+    with pytest.raises(ValueError, match="Invalid EPyMARL checkout"):
+        training_runtime(args)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "tabx_pipeline.py").touch()
+    assert training_runtime(args) == (tmp_path, sys.executable)
 
 
 def stats(mean, wins, episodes=8):

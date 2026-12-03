@@ -104,7 +104,8 @@ def run_collection_job(args, target, job):
                                             expected_episodes=args.episodes_per_tier, outcome_metrics=True)
             atomic_json(target / "verification.json", report)
         return report
-    return collect_tier(args, target, metadata, job["snapshot"], desired(args.episodes_per_tier), outcome_metrics=True)
+    return collect_tier(args, target, metadata, job["snapshot"], desired(args.episodes_per_tier), outcome_metrics=True,
+                        check_epymarl_source=False)
 
 
 def main(argv=None):
@@ -146,7 +147,7 @@ def main(argv=None):
             pending.append((target, job))
     failed = False
     if pending:
-        runtime = None if args.verify else training_runtime(args, batch)
+        runtime = None if args.verify else training_runtime(args)
         with ProcessPoolExecutor(max_workers=min(args.workers, len(pending)), mp_context=get_context("spawn")) as pool:
             if runtime is None:
                 futures = {pool.submit(run_collection_job, args, target, job): target for target, job in pending}
