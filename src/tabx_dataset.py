@@ -19,6 +19,12 @@ FRAME_FIELDS = {"obs": (np.float32, (10, 378)), "state": (np.float32, (340,)),
 STEP_FIELDS = {"actions": (np.int64, (10, 1)), "reward": (np.float32, (1,)),
                "terminated": (np.uint8, (1,))}
 LABEL_FIELDS = {"teacher_actions": (np.int64, (10, 1)), "teacher_mask": (np.uint8, (10, 1))}
+MAICC_FRAME_FIELDS = {"visible_matrix": (np.uint8, (20, 20)), "attack_target": (np.int32, (20,)),
+                      "unit_max_health": (np.float32, (20,)), "unit_is_alive": (np.uint8, (20,))}
+MAICC_STEP_FIELDS = {"reward_individual": (np.float32, (10,)), "actions_reference": (np.int32, (10,)),
+                     "actions_reference_distribution": (np.float32, (10, 8))}
+MAICC_EXTENSION = "tabx-maicc-fields-1"
+MAICC_REFERENCE_HARD_MODES = ("argmax", "heuristic_advanced")
 
 
 def transition_fields(steps):
@@ -34,11 +40,20 @@ EPISODE_FIELDS = {"seed": np.int64, "length": np.int64, "return": np.float64,
 
 
 class EpisodeRecorder:
+    def __init__(self, *, maicc_capture=None, maicc_reference=None):
+        if (maicc_capture is None) != (maicc_reference is None):
+            raise ValueError("MAICC capture and reference policy must be configured together")
+        self.maicc_capture = maicc_capture
+        self.maicc_reference = maicc_reference
+
     def start(self, frame, seed):
         self.seed = int(seed)
         self.frames = {name: [np.asarray(frame[name]).copy()] for name in FRAME_FIELDS}
         self.transitions = {name: [] for name in STEP_FIELDS}
         self.episode = None
+        if self.maicc_capture is not None:
+            self.maicc_frames = {name: [value] for name, value in self.maicc_capture.start().items()}
+            self.maicc_rewards = []
 
     def step(self, actions, reward, terminated, next_frame, info, *, teacher_actions=None, teacher_mask=None):
         if hasattr(actions, "detach"):
@@ -59,6 +74,11 @@ class EpisodeRecorder:
         self.transitions["terminated"].append([terminated])
         for name in FRAME_FIELDS:
             self.frames[name].append(np.asarray(next_frame[name]).copy())
+        if self.maicc_capture is not None:
+            supplemental_frame, shaped = self.maicc_capture.step(reward)
+            for name, value in supplemental_frame.items():
+                self.maicc_frames[name].append(value)
+            self.maicc_rewards.append(shaped)
 
     def finish(self, info):
         length = len(self.transitions["actions"])
@@ -71,15 +91,60 @@ class EpisodeRecorder:
                             end_reason=reason, hit_time_limit=int(info["hit_time_limit"]),
                             ally_hp_ratio=info["ally_hp_ratio"], enemy_hp_ratio=info["enemy_hp_ratio"]),
         }
+        if self.maicc_capture is not None:
+            self.episode["frames"].update({name: np.stack(values) for name, values in self.maicc_frames.items()})
+            self.episode["transitions"].update(self.maicc_reference(self.episode),
+                                               reward_individual=np.stack(self.maicc_rewards))
         validate_episode(self.episode)
 
 
-def validate_episode(episode, limit=512):
+def _maicc_fields(frames, steps):
+    frame_names = set(MAICC_FRAME_FIELDS).intersection(frames)
+    step_names = set(MAICC_STEP_FIELDS).intersection(steps)
+    if not frame_names and not step_names:
+        return {}, {}
+    if frame_names != set(MAICC_FRAME_FIELDS) or step_names != set(MAICC_STEP_FIELDS):
+        missing = (set(MAICC_FRAME_FIELDS) - frame_names) | (set(MAICC_STEP_FIELDS) - step_names)
+        raise ValueError(f"Incomplete H5 MAICC extension: {', '.join(sorted(missing))}")
+    return MAICC_FRAME_FIELDS, MAICC_STEP_FIELDS
+
+
+def _validate_maicc_marker(metadata, enabled):
+    marker = metadata.get("maicc")
+    if enabled:
+        if not isinstance(marker, dict) or marker.get("version") != MAICC_EXTENSION:
+            raise ValueError("H5 MAICC fields require versioned metadata")
+        if not marker.get("reference") or not marker.get("individual_reward"):
+            raise ValueError("H5 MAICC fields require reference and individual reward provenance")
+        if marker["reference"].get("hard") not in MAICC_REFERENCE_HARD_MODES:
+            raise ValueError("Unknown H5 MAICC reference hard-label mode")
+    elif marker is not None:
+        raise ValueError("H5 has MAICC metadata but no MAICC fields")
+
+
+def validate_reference_labels(actions, probabilities, *, hard=None, legal=None):
+    if np.any((actions < 0) | (actions >= 8)):
+        raise ValueError("actions_reference outside the TABX action space")
+    if (not np.isfinite(probabilities).all() or np.any((probabilities < 0) | (probabilities > 1))
+            or not np.allclose(probabilities.sum(-1), 1, rtol=0, atol=1e-6)):
+        raise ValueError("Invalid reference probabilities")
+    if hard == "argmax" and not np.array_equal(probabilities.argmax(-1), actions):
+        raise ValueError("Reference hard actions differ from the probability argmax")
+    if legal is not None:
+        if np.any(probabilities[~legal] != 0):
+            raise ValueError("Reference policy assigned probability to unavailable actions")
+        if not np.take_along_axis(legal, actions[..., None], axis=-1).all():
+            raise ValueError("Reference hard action is unavailable")
+
+
+def validate_episode(episode, limit=512, *, reference_hard=None):
     frames, steps, stats = episode["frames"], episode["transitions"], episode["episode"]
     length = int(stats["length"])
     if not 1 <= length <= limit:
         raise ValueError(f"Invalid episode length {length}")
-    for fields, specification, count in ((frames, FRAME_FIELDS, length + 1), (steps, transition_fields(steps), length)):
+    extra_frames, extra_steps = _maicc_fields(frames, steps)
+    for fields, specification, count in ((frames, dict(FRAME_FIELDS, **extra_frames), length + 1),
+                                          (steps, dict(transition_fields(steps), **extra_steps), length)):
         for name, (dtype, shape) in specification.items():
             value = fields[name]
             if value.shape != (count, *shape) or value.dtype != np.dtype(dtype):
@@ -102,6 +167,9 @@ def validate_episode(episode, limit=512):
         raise ValueError("Action out of range")
     if not np.take_along_axis(frames["avail_actions"][:-1], actions[..., None], axis=-1).all():
         raise ValueError("Illegal recorded action")
+    if extra_steps:
+        validate_reference_labels(steps["actions_reference"], steps["actions_reference_distribution"],
+                                  hard=reference_hard, legal=frames["avail_actions"][:-1].astype(bool))
     if "teacher_actions" in steps:
         labels, label_mask = steps["teacher_actions"], steps["teacher_mask"]
         if not np.isin(label_mask, [0, 1]).all():
@@ -132,6 +200,10 @@ def trajectory_hash(episode):
     if "teacher_actions" in episode["transitions"]:
         for name in LABEL_FIELDS:
             digest.update(episode["transitions"][name].tobytes())
+    extra_frames, extra_steps = _maicc_fields(episode["frames"], episode["transitions"])
+    for group, fields in (("frames", extra_frames), ("transitions", extra_steps)):
+        for name in fields:
+            digest.update(episode[group][name].tobytes())
     return digest.hexdigest()
 
 
@@ -157,8 +229,13 @@ def write_shard(path, episodes, metadata):
     if any(set(transition_fields(ep["transitions"])) != set(fields) for ep in episodes):
         raise ValueError("Cannot mix labeled and legacy episodes in one shard")
     schema = SCHEMA_VERSION if "teacher_actions" in fields else LEGACY_SCHEMA_VERSION
+    extra_frames, extra_steps = _maicc_fields(episodes[0]["frames"], episodes[0]["transitions"])
+    _validate_maicc_marker(metadata, bool(extra_frames))
+    if any(_maicc_fields(ep["frames"], ep["transitions"])[0] != extra_frames for ep in episodes):
+        raise ValueError("Cannot mix MAICC and legacy episodes in one shard")
     metadata.setdefault("label_source", "deterministic_teacher" if schema == SCHEMA_VERSION else "executed_actions")
-    lengths = [validate_episode(ep, metadata.get("episode_limit", 512)) for ep in episodes]
+    hard = metadata.get("maicc", {}).get("reference", {}).get("hard")
+    lengths = [validate_episode(ep, metadata.get("episode_limit", 512), reference_hard=hard) for ep in episodes]
     if len({ep["episode"]["seed"] for ep in episodes}) != len(episodes):
         raise ValueError("Duplicate seeds in shard")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -170,7 +247,8 @@ def write_shard(path, episodes, metadata):
         with h5py.File(tmp, "w") as data:
             data.attrs["schema_version"] = schema
             data.attrs["metadata"] = json.dumps(metadata, sort_keys=True, allow_nan=False)
-            for group, fields in (("frames", FRAME_FIELDS), ("transitions", fields)):
+            for group, fields in (("frames", dict(FRAME_FIELDS, **extra_frames)),
+                                  ("transitions", dict(fields, **extra_steps))):
                 for name in fields:
                     values = np.concatenate([ep[group][name] for ep in episodes], axis=0)
                     data.create_dataset(f"{group}/{name}", data=values, chunks=True, compression="gzip", compression_opts=4,
@@ -192,35 +270,38 @@ def write_shard(path, episodes, metadata):
 
 def read_episode(path, index):
     with h5py.File(path, "r") as data:
-        fields = _shard_fields(data)
+        metadata = json.loads(data.attrs["metadata"])
+        frames, fields = _shard_fields(data, metadata)
         fo, so = data["episodes/frame_offsets"], data["episodes/step_offsets"]
         if not 0 <= index < len(fo) - 1:
             raise IndexError(index)
         result = {
-            "frames": {name: data[f"frames/{name}"][fo[index]:fo[index + 1]] for name in FRAME_FIELDS},
+            "frames": {name: data[f"frames/{name}"][fo[index]:fo[index + 1]] for name in frames},
             "transitions": {name: data[f"transitions/{name}"][so[index]:so[index + 1]] for name in fields},
-            "label_source": json.loads(data.attrs["metadata"]).get("label_source", "executed_actions"),
+            "label_source": metadata.get("label_source", "executed_actions"),
             "episode": {name: data[f"episodes/{name}"][index].item() for name in EPISODE_FIELDS},
         }
     return result
 
 
-def _shard_fields(data):
+def _shard_fields(data, metadata):
     schema = data.attrs["schema_version"]
     if schema not in (SCHEMA_VERSION, LEGACY_SCHEMA_VERSION):
         raise ValueError("Unknown HDF5 schema")
     fields = dict(STEP_FIELDS, **LABEL_FIELDS) if schema == SCHEMA_VERSION else STEP_FIELDS
     if schema == LEGACY_SCHEMA_VERSION and any(f"transitions/{key}" in data for key in LABEL_FIELDS):
         raise ValueError("Legacy schema cannot contain unversioned teacher labels")
-    return fields
+    extra_frames, extra_steps = _maicc_fields(data["frames"], data["transitions"])
+    _validate_maicc_marker(metadata, bool(extra_frames))
+    return dict(FRAME_FIELDS, **extra_frames), dict(fields, **extra_steps)
 
 
 def verify_shard(path, expected=None, *, verify_trajectories=True, include_outcomes=False):
     """Validate a shard's structure, optionally decoding its episode payloads."""
     with h5py.File(path, "r") as data:
-        fields = _shard_fields(data)
         schema = data.attrs["schema_version"]
         metadata = json.loads(data.attrs["metadata"])
+        frames, fields = _shard_fields(data, metadata)
         layout = shard_layout(metadata)
         if expected:
             for key, value in expected.items():
@@ -232,7 +313,7 @@ def verify_shard(path, expected=None, *, verify_trajectories=True, include_outco
                 len(so) != len(fo) or fo[0] != 0 or so[0] != 0 or
                 not np.array_equal(np.diff(fo), lengths + 1) or not np.array_equal(np.diff(so), lengths)):
             raise ValueError("Invalid independent frame/step offsets")
-        for group, fields, count in (("frames", FRAME_FIELDS, fo[-1]), ("transitions", fields, so[-1])):
+        for group, fields, count in (("frames", frames, fo[-1]), ("transitions", fields, so[-1])):
             for name, (dtype, shape) in fields.items():
                 dataset = data[f"{group}/{name}"]
                 if dataset.shape != (count, *shape) or dataset.dtype != np.dtype(dtype):
@@ -252,7 +333,8 @@ def verify_shard(path, expected=None, *, verify_trajectories=True, include_outco
     if verify_trajectories:
         for index in range(len(lengths)):
             episode = read_episode(path, index)
-            validate_episode(episode, metadata.get("episode_limit", 512))
+            hard = metadata.get("maicc", {}).get("reference", {}).get("hard")
+            validate_episode(episode, metadata.get("episode_limit", 512), reference_hard=hard)
             expected_present = np.broadcast_to(layout.present[:10], episode["frames"]["present"].shape)
             if not np.array_equal(episode["frames"]["present"], expected_present):
                 raise ValueError("Present masks differ from the native roster")
@@ -279,8 +361,9 @@ def read_episode_batch(path, indices=None, device="cpu"):
     transition_mask makes it impossible to mistake its unexecuted action for data.
     """
     with h5py.File(path, "r") as data:
-        _shard_fields(data)
-        shard_layout(json.loads(data.attrs["metadata"]))
+        metadata = json.loads(data.attrs["metadata"])
+        _shard_fields(data, metadata)
+        shard_layout(metadata)
         count = len(data["episodes/length"])
     indices = list(range(count)) if indices is None else list(indices)
     episodes = [read_episode(path, index) for index in indices]

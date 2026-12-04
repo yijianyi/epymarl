@@ -333,11 +333,36 @@ def load_tiers(root, path, rule):
     return tiers, run_dir
 
 
+def add_maicc_collection_options(parser):
+    parser.add_argument("--maicc-reward-module", help="AnyTABX individual_reward.py for MAICC H5 fields")
+    parser.add_argument("--maicc-reference-snapshot", help="TABX checkpoint for MAICC labels on behavior observations")
+    parser.add_argument("--maicc-reference-hard", choices=("argmax", "heuristic_advanced"),
+                        help="Hard-label source for MAICC H5 fields (default: argmax)")
+
+
+def maicc_collection_settings(args):
+    reward_module = getattr(args, "maicc_reward_module", None)
+    reference_snapshot = getattr(args, "maicc_reference_snapshot", None)
+    hard = getattr(args, "maicc_reference_hard", None)
+    if not (reward_module or reference_snapshot or hard):
+        return None
+    if not (reward_module and reference_snapshot):
+        raise ValueError("MAICC collection requires both --maicc-reward-module and --maicc-reference-snapshot")
+    from tabx_dataset import MAICC_REFERENCE_HARD_MODES
+
+    hard = hard or "argmax"
+    if hard not in MAICC_REFERENCE_HARD_MODES:
+        raise ValueError(f"Unsupported MAICC reference hard-label mode: {hard}")
+    return Path(reward_module).expanduser().resolve(), Path(reference_snapshot).expanduser().resolve(), hard
+
+
 def collect_tier(args, target, metadata, snapshot, desired, *, outcome_metrics=False, check_epymarl_source=True):
-    from tabx_dataset import EpisodeRecorder, verify_shard, write_shard
+    from tabx_dataset import EpisodeRecorder, MAICC_EXTENSION, verify_shard, write_shard
     from tabx_storage import atomic_json, file_sha256, read_json
     import hashlib
 
+    maicc = maicc_collection_settings(args)
+    metadata = dict(metadata)
     with collection_lock(target):
         keys = ("task_hash", "timeout_rule", "tier", "checkpoint_hash", "tiers_hash")
         expected = {key: metadata[key] for key in keys}
@@ -347,6 +372,7 @@ def collect_tier(args, target, metadata, snapshot, desired, *, outcome_metrics=F
         registered = {entry["path"]: entry["sha256"] for entry in read_json(manifest_path)["shards"]} if manifest_path.exists() else {}
         complete, outcomes, shards = set(), [], []
         existing = sorted(target.glob("*.h5"))
+        previous_maicc = None
         if not registered.keys() <= {path.name for path in existing}:
             raise ValueError("A shard from the collection manifest is missing")
         for path in existing:
@@ -354,6 +380,10 @@ def collect_tier(args, target, metadata, snapshot, desired, *, outcome_metrics=F
             if path.name in registered and digest != registered[path.name]:
                 raise ValueError(f"Published shard SHA-256 mismatch: {path}")
             verified = verify_shard(path, expected, include_outcomes=outcome_metrics)
+            marker = verified["metadata"].get("maicc")
+            if bool(marker) != bool(maicc) or (shards and marker != previous_maicc):
+                raise ValueError(f"MAICC collection settings differ from existing shards: {path}; use a new data directory")
+            previous_maicc = marker
             if complete.intersection(verified["seeds"]):
                 raise ValueError("Duplicate collection seeds across shards")
             complete.update(verified["seeds"])
@@ -364,15 +394,27 @@ def collect_tier(args, target, metadata, snapshot, desired, *, outcome_metrics=F
         started = time.monotonic()
         steps = 0
         try:
-            if missing:
+            recorder_options = {}
+            if missing or maicc:
                 runner = build_rollout(snapshot, args.bank, args.rule, args.tabx_root,
                                        check_epymarl_source=check_epymarl_source)
                 metadata["episode_limit"] = runner.episode_limit
+            if maicc:
+                from tabx_maicc_replay import Capture, individual_reward, reference_policy
+
+                reward_module, reference_snapshot, hard = maicc
+                reward, reward_meta = individual_reward(reward_module, runner.env)
+                reference, reference_meta = reference_policy(reference_snapshot, runner.env.manifest, runner.env.rule,
+                                                             env=runner.env, hard=hard)
+                metadata["maicc"] = dict(version=MAICC_EXTENSION, individual_reward=reward_meta, reference=reference_meta)
+                if existing and metadata["maicc"] != previous_maicc:
+                    raise ValueError("MAICC reward or reference provenance changed; use a new data directory")
+                recorder_options.update(maicc_capture=Capture(runner.env, reward), maicc_reference=reference)
             for start in range(0, len(missing), args.shard_episodes):
                 episodes = []
                 seeds = missing[start:start + args.shard_episodes]
                 for seed in seeds:
-                    recorder = EpisodeRecorder()
+                    recorder = EpisodeRecorder(**recorder_options)
                     result = rollout(runner, seed, recorder)
                     steps += result["length"]
                     episodes.append(recorder.episode)
@@ -423,7 +465,8 @@ def collect(args):
         collect_tier(args, target, metadata, resolve_under(root, tiers["tiers"][tier]["snapshot"]), desired)
 
 
-def verify_collection_tier(directory, metadata, desired_seeds, expected_episodes=None, *, outcome_metrics=False):
+def verify_collection_tier(directory, metadata, desired_seeds, expected_episodes=None, *, outcome_metrics=False,
+                           verify_batches=True):
     import numpy as np
     from tabx_dataset import read_episode, read_episode_batch, verify_shard
     from tabx_storage import file_sha256, read_json
@@ -445,14 +488,15 @@ def verify_collection_tier(directory, metadata, desired_seeds, expected_episodes
         steps += result["steps"]
         size += result["bytes"]
         outcomes.extend(result.get("outcomes", []))
-        # Exercise every published shard through the downstream reader.
-        batch, lengths = read_episode_batch(shard, [0])
-        ep = read_episode(shard, 0)
-        length = int(lengths[0])
-        for name in ("obs", "state", "avail_actions"):
-            np.testing.assert_array_equal(batch[name][0, :length + 1].cpu().numpy(), ep["frames"][name])
-        for name in ("actions", "reward", "terminated"):
-            np.testing.assert_array_equal(batch[name][0, :length].cpu().numpy(), ep["transitions"][name])
+        if verify_batches:
+            # Exercise every published shard through the downstream reader.
+            batch, lengths = read_episode_batch(shard, [0])
+            ep = read_episode(shard, 0)
+            length = int(lengths[0])
+            for name in ("obs", "state", "avail_actions"):
+                np.testing.assert_array_equal(batch[name][0, :length + 1].cpu().numpy(), ep["frames"][name])
+            for name in ("actions", "reward", "terminated"):
+                np.testing.assert_array_equal(batch[name][0, :length].cpu().numpy(), ep["transitions"][name])
     desired = set(desired_seeds(collection["requested_episodes"]))
     if not desired.issubset(seeds) or seeds != set(collection["seeds"]) or len(seeds) != collection["published_episodes"]:
         raise ValueError("Missing or mismatched collection seeds")
@@ -745,6 +789,7 @@ def parser():
     collect_command.add_argument("--tiers", required=True)
     collect_command.add_argument("--episodes-per-tier", type=int, default=500)
     collect_command.add_argument("--shard-episodes", type=int, default=10)
+    add_maicc_collection_options(collect_command)
     verify_command = common("verify", "Validate shards and EpisodeBatch readback", root=True)
     verify_command.add_argument("--tiers", required=True)
     verify_command.add_argument("--task", required=True)

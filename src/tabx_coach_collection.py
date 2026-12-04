@@ -9,7 +9,7 @@ from pathlib import Path
 from tabx_coach_runtime import add_training_runtime_options, run_training_collection, training_runtime
 from tabx_coach_selection import MEDIUM_PARAMETERS, SUPPORTED_SCHEMAS, phase_seeds, selection_path
 from tabx_medium_cli import positive_int, repo_path
-from tabx_pipeline import collect_tier, collection_lock, configure_collection, verify_collection_tier
+from tabx_pipeline import add_maicc_collection_options, collect_tier, collection_lock, configure_collection, verify_collection_tier
 from tabx_scheduler import task_selection
 from tabx_storage import (SEED_PROTOCOL, atomic_json, ensure_output_contract, file_sha256, read_json,
                           read_training_completion, resolve_under, safe_component, sealed_snapshot_manifest,
@@ -123,6 +123,7 @@ def main(argv=None):
     parser.add_argument("--workers", type=positive_int, default=4, help="Concurrent CPU collection jobs")
     parser.add_argument("--threads", type=positive_int, default=1, help="CPU threads per worker")
     parser.add_argument("--shard-episodes", type=positive_int, default=8, help="Maximum new episodes per HDF5 shard")
+    add_maicc_collection_options(parser)
     parser.add_argument("--verify", action="store_true", help="Verify existing HDF5 shards and read them as EpisodeBatch")
     args = parser.parse_args(argv)
     args.tabx_root = args.cpu_affinity = None

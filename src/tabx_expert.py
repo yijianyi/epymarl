@@ -8,6 +8,8 @@ import numpy as np
 from envs.tabx_tasks import ENEMY_HEURISTIC, official_tabx_root
 from tabx_expert_shards import demonstration_directory, published_expert_shards
 
+HEURISTIC_SEED_PROTOCOL = "fold_in_episode_seed_0x54454143"
+
 
 @lru_cache(maxsize=32)
 def _policy(n_units, n_zones):
@@ -37,10 +39,17 @@ class HeuristicTeacher:
 
     def actions_and_labels(self, *, include_labels=True):
         """Compute behavior/epsilon-zero advice from the same pre-step memory."""
+        return self._actions_and_labels(self.env.get_native_observations(), self.env.get_agent_alive(),
+                                        self.env.get_avail_actions(), include_labels)
+
+    def actions_from_frame(self, obs, alive, avail):
+        """Read a recorded action-time frame and advance the same policy memory."""
+        native = {key: self.env.layout.unpack_local(obs[i], i)
+                  for i, key in enumerate(self.env.base_env.ally_keys) if alive[i]}
+        return self._actions_and_labels(native, alive, avail, False)[0]
+
+    def _actions_and_labels(self, obs, alive, avail, include_labels):
         import jax
-        obs = self.env.get_native_observations()
-        alive = self.env.get_agent_alive()
-        avail = self.env.get_avail_actions()
         actions = np.full(10, self.env.IDLE, dtype=np.int64)
         labels = actions.copy()
         for i, key in enumerate(self.env.base_env.ally_keys):
@@ -76,7 +85,7 @@ class HeuristicTeacher:
                     opponent=ENEMY_HEURISTIC,
                     opponent_epsilon=float(np.asarray(self.env.params["heuristic_params"].epsilon).item()),
                     opponent_parameter_sha256=file_sha256(parameters / f"{ENEMY_HEURISTIC}.json"),
-                    teacher_seed_protocol="fold_in_episode_seed_0x54454143")
+                    teacher_seed_protocol=HEURISTIC_SEED_PROTOCOL)
 
 
 def teacher_rollout(env, teacher, seed, recorder=None):

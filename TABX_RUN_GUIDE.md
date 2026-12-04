@@ -154,6 +154,30 @@ python scripts/collect_mappo_medium_coach_data.py \
 
 正式轨迹写入 `COACH_DATA_ROOT/hp/<batch>/<task>/<选档清单哈希前缀>/<high|half>/`。各档的 `manifest.json` 保存实际回报分布与胜率。重复运行会复用通过校验的分片。采集命令追加 `--verify` 可校验整个数据清单，检查实际局数是否等于 `--episodes-per-tier`，并通过下游 `EpisodeBatch` 读取每个分片。
 
+#### 导出 MAICC 数据
+
+`--input` 接受单个 H5 或包含 `manifest.json` 的分片目录。先用 `--dry-run` 查看字段来源和行为权重的 SHA-256。策略映射 JSON 以这个 SHA-256 为键，每项填写 `name` 和 `policy_id`。零探索的 High 和 Half 都使用 AnyTABX 的 `policy_tag=7`，可以给 Half 分配 `policy_id=9`。导出器从同一映射生成 `behavior_mix`、`policy_id_mapping` 和策略编号数组。标签 8 由下游转换器用于掩码。High 和 Half 各用一个输出根目录。
+
+```bash
+REWARD_MODULE="$ANYTABX_ROOT/src/tabx/wrappers/individual_reward.py"
+python scripts/export_tabx_maicc_npy.py --input "$HALF_H5_DIR" --dry-run
+python scripts/export_tabx_maicc_npy.py --input "$HALF_H5_DIR" --verify-replay \
+  --bank "$TASK_BANK" --reward-module "$REWARD_MODULE"
+python scripts/export_tabx_maicc_npy.py --input "$HALF_H5_DIR" \
+  --output-root "$MAICC_HALF_ROOT" --task-index 1340 --max-records 1 \
+  --bank "$TASK_BANK" --reward-module "$REWARD_MODULE" \
+  --policy-map "$MAICC_POLICY_MAP" --reference-snapshot "$HIGH_CHECKPOINT" \
+  --reference-hard heuristic_advanced
+```
+
+两套标签读取同一条行为轨迹的动作前观测，参考策略每局重置。`--reference-snapshot` 始终指定软概率来源。MAPPO 保存按可用动作归一化的 actor 概率，QMIX 保存零探索贪心分布。`--reference-hard heuristic_advanced` 使用样例的 Advanced 参数、独立记忆和按回合种子初始化的随机状态生成硬动作。默认的 `--reference-hard argmax` 取同一 RL 权重的最大概率动作。
+
+默认每个 record 最多 3000 步，从新回合开始。若空间只够写入下一局的前缀，该局剩余步数记入 `export_report.json`，下一条 record 从下一整局开始。源数据耗尽时会保存较短的末条 record。`--packing whole-episodes` 在整局边界封存 record，保留所有 transition。每条 record 的 `meta.json` 记录各片段的分片、种子、H5 帧和 transition 偏移、输出起始行及长度。占位槽的可见性为 0、攻击目标为 -1、个体奖励为 0。
+
+用 AnyTABX 的 `python -m generate.agent_centric_comm --record_dir <record路径> --output_root <转换目录> --mask_prob 0` 验证第一条 record 的通信字段和策略映射后，可去掉 `--max-records 1` 继续导出。同配置重跑会校验并复用已有的 record。
+
+新采集可给 `scripts/collect_mappo_medium_coach_data.py` 或 `src/tabx_pipeline.py collect` 同时传入 `--maicc-reward-module` 和 `--maicc-reference-snapshot`，用 `--maicc-reference-hard` 选择硬标签来源，并使用新采集目录。跨 checkout 采集会先检查扩展版本和标签模式，采集结束后核验分片及参考权重和奖励配置。仅需切换解释器时可单独传入 `--training-python`。导出已含补充字段的 H5 时可省略 `--bank`、`--reward-module` 和 `--reference-snapshot`，硬标签模式随 H5 元数据读取。
+
 #### 已训练批次复选
 
 在新版仓库运行下列命令。Coach 补评和采集默认用当前仓库和 Python 加载旧权重，仍验证权重完整性、任务布局、超时规则、官方 TABX 参数和依赖版本。需要切换时可用 `--training-checkout` 指定包含 TABX 子模块的 checkout，或用 `--training-python` 指定解释器。训练续跑继续校验批次的源码指纹。修改回报、动作映射或终局语义时，应同步更新对应的 TABX 兼容版本。
