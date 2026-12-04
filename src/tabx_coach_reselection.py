@@ -6,10 +6,11 @@ import sys
 
 from tabx_coach_collection import read_coach_selection
 from tabx_coach_runtime import add_training_runtime_options, spawn_training_eval_workers, training_runtime
-from tabx_coach_selection import (LEGACY_SCREEN_Q_BASIS, RANDOM_REPORT_ERRORS, SCHEMA, CoachEvaluation, coach_eval_request,
+from tabx_coach_selection import (LEGACY_SCREEN_Q_BASIS, REPORT_ERRORS, SCHEMA_V3, CoachEvaluation, coach_eval_request,
                                  coach_eval_scope, finalize_selection, screen_candidates, screen_snapshots, selection_path,
                                  write_coach_reports)
 from tabx_medium_cli import REPOSITORY, positive_float, positive_int, repo_path
+from tabx_reporting import evaluation_summary
 from tabx_scheduler import batch_lock, task_selection
 from tabx_storage import (EvalQueue, atomic_json, read_json, read_training_completion, resolve_under,
                           safe_component, sealed_snapshot_path, simulator_identity)
@@ -65,23 +66,25 @@ def confirmation_requests(queue, selection, scope, nominations):
     original_scope = coach_eval_scope(selection["batch_id"])
     previous_scope = coach_eval_scope(selection["batch_id"], ".coach-reselect-v2-")
 
-    def find(policy, existing_key, candidate=None, *, evaluate_missing):
+    def find(policy, existing_key, candidate=None, *, evaluate_missing, optional=False):
         request = coach_eval_request(selection, original_scope, "coach_confirm", policy, candidate)
         key = queue.request_id(request)
         error = None
         if existing_key is not None and existing_key != key:
             error = f"Saved confirmation request does not match the original protocol: {existing_key}"
-            if policy != "uniform_legal":
+            if not optional:
                 raise ValueError(error)
         for cached_scope in (original_scope, scope, previous_scope):
             cached = dict(request, batch_id=cached_scope)
             cached_key = queue.request_id(cached)
             try:
                 report = queue.completed_result(cached_key)
-            except RANDOM_REPORT_ERRORS as invalid:
-                if policy != "uniform_legal":
+                if report is not None and optional and candidate is not None:
+                    evaluation_summary(cached_key, report, candidate["t_env"])
+            except REPORT_ERRORS as invalid:
+                if not optional:
                     raise
-                error = str(invalid)
+                error = f"{type(invalid).__name__}: {invalid}"
                 continue
             if report is not None:
                 reports[cached_key] = report
@@ -96,11 +99,13 @@ def confirmation_requests(queue, selection, scope, nominations):
 
     for policy in ("medium", "uniform_legal"):
         field = f"confirm_{policy}_request_id"
-        selection[field] = find(policy, selection.get(field), evaluate_missing=policy == "medium" and nominations is not None)
+        selection[field] = find(policy, selection.get(field),
+                                evaluate_missing=policy == "medium" and nominations is not None,
+                                optional=policy == "uniform_legal")
     for item in selection["candidates"]:
         nominated = nominations is not None and (item["group"], item["checkpoint_hash"]) in nominations
         item["confirm_request_id"] = find("coach_checkpoint", item.get("confirm_request_id"), item,
-                                          evaluate_missing=nominated)
+                                          evaluate_missing=nominated, optional=item.get("role") == "half_review")
     return reports, pending, errors
 
 
@@ -133,7 +138,8 @@ def reselect(args, root, directory, batch, tasks):
                 screen_basis = selection["screen_reference"].setdefault("q_basis", LEGACY_SCREEN_Q_BASIS)
                 for item in selection["candidates"]:
                     item.setdefault("q_screen_basis", screen_basis)
-                selection.update(schema_version=SCHEMA, source_selection=str(path.relative_to(root)),
+                selection.pop("half_review", None)
+                selection.update(schema_version=SCHEMA_V3, source_selection=str(path.relative_to(root)),
                                  source_selection_sha256=digest)
                 nominations = None
                 if not args.cached_only:
@@ -152,11 +158,13 @@ def reselect(args, root, directory, batch, tasks):
                 errors.update(eval_errors)
             if evaluation.stopping:
                 return 130
-            random_keys = {selection["confirm_uniform_legal_request_id"] for selection in selections.values()}
-            failed = not args.cached_only and bool(errors.keys() - random_keys)
+            optional_keys = {selection["confirm_uniform_legal_request_id"] for selection in selections.values()}
+            optional_keys.update(item["confirm_request_id"] for selection in selections.values()
+                                 for item in selection["candidates"] if item.get("role") == "half_review")
+            failed = not args.cached_only and bool(errors.keys() - optional_keys)
             for task, selection in selections.items():
                 target = selection_path(output, task)
-                candidates = selection["candidates"]
+                candidates = [item for item in selection["candidates"] if item.get("role") != "half_review"]
                 reason = None
                 if reports.get(selection["confirm_medium_request_id"]) is None:
                     reason = "missing_medium_confirmation"

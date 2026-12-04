@@ -79,19 +79,21 @@ class HeuristicTeacher:
                     teacher_seed_protocol="fold_in_episode_seed_0x54454143")
 
 
-def teacher_rollout(env, teacher, seed, recorder=None):
+def teacher_rollout(env, teacher, seed, recorder=None, *, include_labels=True):
     from envs.tabx_outcome import END_REASONS
     started = time.monotonic()
     env.reset(seed=int(seed))
     teacher.reset(int(seed))
     if recorder is not None:
         recorder.start(env.get_frame(), seed)
+    record_labels = recorder is not None and include_labels
     total, length, ended = 0., 0, False
     while not ended:
-        if recorder is None:
-            actions = teacher.actions()
-        else:
+        if record_labels:
             actions, labels, label_mask = teacher.actions_and_labels()
+        else:
+            actions = teacher.actions()
+            labels = label_mask = None
         _, reward, terminated, truncated, info = env.step(actions)
         ended = terminated or truncated
         total += reward

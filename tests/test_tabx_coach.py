@@ -12,7 +12,8 @@ from tabx_coach_runtime import REPOSITORY, training_runtime
 from tabx_coach_scheduler import CoachScheduler, coach_jobs
 from tabx_coach_selection import (CONFIRM_Q_BASIS, LEGACY_SCREEN_Q_BASIS, MEDIUM_PARAMETERS, SCHEMA, SCHEMA_V1,
                                  SUPPORTED_SCHEMAS, choose_half, coach_eval_request, coach_eval_scope, confirm_selection,
-                                 eligible_snapshot, pure_ppo_start, screen_candidates, selection_path)
+                                 eligible_snapshot, medium_fallback, nominate_half_reviews, pure_ppo_start,
+                                 screen_candidates, selection_path)
 from tabx_medium_cli import parser
 from tabx_reporting import read_csv
 from tabx_storage import EvalQueue, SEED_PROTOCOL, atomic_json, file_sha256, read_json
@@ -22,6 +23,7 @@ def test_coach_defaults_and_common_window():
     args = parser("coach").parse_args(["--bank", "bank.json", "--tasks", "25,147", "--gpus", "0"])
     assert (args.seeds, args.t_max, args.batch_size, args.bc_steps, args.jobs_per_gpu) == ("1", 3000000, 32, 10000, 12)
     assert (args.screen_episodes, args.confirm_episodes, args.save_model_interval) == (32, 128, 25000)
+    assert args.half_review_per_run == 5
     mix = dict(tabx_mix_start=args.mix_start, tabx_mix_decay_steps=args.mix_decay_steps,
                tabx_mappo_temp_peak=1.0, tabx_mappo_temp_end_step=args.temp_end_step)
     assert pure_ppo_start([mix]) == 50_000
@@ -157,11 +159,13 @@ def test_training_selection_attempts_random_last_and_ignores_its_failure(tmp_pat
                                 args=SimpleNamespace(resume=False, poll_seconds=0.01), spawn_eval_workers=None,
                                 config=dict(tabx_master_seed=0, tabx_screen_episodes=2, env_args=dict(max_episode_steps=8)),
                                 manifest=dict(rule="hp", batch_id="coach", tasks=["25"], bank_hash="bank",
-                                              task_hashes={"25": "task"}, identity=dict(confirm_episodes=2)))
+                                              task_hashes={"25": "task"},
+                                              identity=dict(confirm_episodes=2, half_review_per_run=5)))
     calls = []
 
-    def evaluate(self, requests):
+    def evaluate(self, requests, *, allow_request_errors=False):
         requests = list(requests)
+        assert not allow_request_errors
         calls.append([request["request_type"] for request in requests])
         if len(calls) == 2 and read_error is not None:
             raise read_error("random worker failed")
@@ -180,6 +184,7 @@ def test_training_selection_attempts_random_last_and_ignores_its_failure(tmp_pat
     assert calls == [["medium", "coach_checkpoint", "coach_checkpoint"], ["uniform_legal", "uniform_legal"]]
     selection = read_json(selection_path(tmp_path, "25"))
     assert selection["schema_version"] == SCHEMA and all(selection["selected"].values())
+    assert selection["half_review"] == dict(submitted=0, completed=0, fallback_reason=None)
     screen = selection["screen_reference"]
     confirm = selection["confirm_reference"]
     errors = selection["evaluation_errors"]
@@ -194,6 +199,260 @@ def test_training_selection_attempts_random_last_and_ignores_its_failure(tmp_pat
         assert errors == {bad_key: "Invalid random report (KeyError): 'return_value'"}
     assert ("missing_screen_random" in selection["screen_diagnostics"]) == (screen["random"] is None)
     assert ("missing_confirm_random" in selection["confirm_diagnostics"]) == (confirm["random"] is None)
+
+
+def test_half_review_nominates_lowest_unused_weights_with_a_per_run_cap():
+    screens = [dict(candidate("B", step, mean, 2), checkpoint_hash=weight, run_id=run, screen=stats(mean, 2))
+               for step, mean, weight, run in [(32, 10, "high", "run1"), (64, 1, "seen", "run2"),
+               (96, 2, "shared", "run1"), (128, 3, "shared", "run2"), (160, 4, "a", "run1"),
+               (192, 5, "b", "run2"), (224, 6, "high", "run2")]]
+    selection = dict(candidates=[screens[1]], selected=dict(high=screens[0]),
+                     screen_reference=dict(low_mean_return=1, gap=9))
+    reviews = list(nominate_half_reviews(selection, screens, 1))
+    assert [(item["run_id"], item["checkpoint_hash"], item["q_screen"]) for item in reviews] == [
+        ("run1", "shared", 1 / 9), ("run2", "b", 4 / 9)]
+    assert all(item["role"] == "half_review" for item in reviews)
+    assert not list(nominate_half_reviews(selection, screens, 0))
+
+
+@pytest.mark.parametrize("scenario", ["weight", "no_lower", "review_failed", "bad_review", "no_high", "missing_medium"])
+def test_training_selection_reviews_only_for_half_and_falls_back(tmp_path, monkeypatch, scenario):
+    official = dict(layout_version="layout", simulator_contract="contract",
+                    parameter_json_sha256={MEDIUM_PARAMETERS: "medium"})
+    monkeypatch.setattr(tabx_coach_selection, "simulator_identity", lambda: official)
+    groups = {group: dict(distinct_eligible_weights=0, failed_screens=0, incomplete_runs=[]) for group in "BCD"}
+    screens = [dict(candidate("B", step, mean, wins), task_id="25", snapshot=f"checkpoints/{step}",
+                    snapshot_manifest_sha256=f"manifest-{step}", screen=stats(mean, wins))
+               for step, mean, wins in [(32, 10, 3), (40, 5, 2), (48, 0, 0), (56, 1, 0)]]
+    monkeypatch.setattr(tabx_coach_selection, "screen_snapshots", lambda *args: (screens, groups))
+    scheduler = SimpleNamespace(queue=EvalQueue(tmp_path), root=tmp_path, directory=tmp_path, jobs=[], inventories={},
+                                args=SimpleNamespace(resume=False, poll_seconds=0.01), spawn_eval_workers=None,
+                                config=dict(tabx_master_seed=0, tabx_screen_episodes=2, env_args=dict(max_episode_steps=8)),
+                                manifest=dict(rule="hp", batch_id="coach", tasks=["25"], bank_hash="bank",
+                                              task_hashes={"25": "task"},
+                                              identity=dict(confirm_episodes=3, half_review_per_run=1)))
+    calls = []
+
+    def evaluate(self, requests, *, allow_request_errors=False):
+        requests = list(requests)
+        assert allow_request_errors == (len(calls) == 1 and requests[0]["request_type"] == "coach_checkpoint")
+        calls.append(requests)
+        reports, errors = {}, {}
+        for request in requests:
+            key = self.queue.request_id(request)
+            snapshot = request.get("snapshot")
+            if request["request_type"] == "medium" and scenario == "missing_medium":
+                errors[key] = "missing Medium"
+                continue
+            if snapshot == "checkpoints/48" and scenario == "review_failed":
+                errors[key] = "review failed"
+                continue
+            mean, wins = {
+                None: (2, 1),
+                "checkpoints/32": (8, 1 if scenario == "no_high" else 2),
+                "checkpoints/40": (9, 1),
+                "checkpoints/48": (4 if scenario == "weight" else 10, 3),
+            }[snapshot]
+            rows = [dict(seed=seed, is_win=int(index < wins), end_reason=2, return_value=mean)
+                    for index, seed in enumerate(request["seeds"])]
+            if snapshot == "checkpoints/48" and scenario == "bad_review":
+                del rows[0]["return_value"]
+            reports[key] = dict(request=request, episodes=rows)
+        return reports, errors
+
+    monkeypatch.setattr(tabx_coach_selection.CoachEvaluation, "evaluate", evaluate)
+    assert tabx_coach_selection.select_coaches(scheduler) == int(scenario == "missing_medium")
+    selection = read_json(selection_path(tmp_path, "25"))
+    high, half = selection["selected"]["high"], selection["selected"]["half"]
+    assert all(request["request_type"] == "uniform_legal" for request in calls[-1])
+    if scenario in ("no_high", "missing_medium"):
+        assert high is half is None and len(calls) == 2
+        assert selection["missing_reasons"]["high"] == (
+            "no_candidate_above_medium" if scenario == "no_high" else "missing_medium_confirmation")
+        return
+
+    assert high["t_env"] == 32
+    assert len(calls) == 3 and len(calls[1]) == 1
+    extra, = calls[1]
+    assert extra["snapshot"] == "checkpoints/48" and extra["seeds"] == selection["confirm_seeds"]
+    assert selection["missing_reasons"]["half"] is None
+    review = selection["half_review"]
+    assert review["submitted"] == 1
+    if scenario == "weight":
+        assert half["role"] == "half_review" and half["confirm"]["wins"] > high["confirm"]["wins"]
+        assert selection["confirm_reference"]["half"]["high_mean_return"] == 8
+        assert review == dict(submitted=1, completed=1, fallback_reason=None)
+    else:
+        assert half == medium_fallback(selection, selection["confirm_reference"]["medium"])
+        assert "medium_fallback" in (tmp_path / "COACH_REPORT.md").read_text()
+        failed_review = scenario in ("review_failed", "bad_review")
+        assert review["completed"] == int(not failed_review)
+        assert review["fallback_reason"] == ("half_review_incomplete" if failed_review
+                                             else "no_distinct_candidate_with_lower_return")
+        if failed_review:
+            assert EvalQueue.request_id(extra) in selection["evaluation_errors"]
+
+
+@pytest.mark.parametrize("failure_stage", ["recover", "complete", "retry", "archive", "complete_and_archive"])
+def test_half_review_isolates_request_failures_across_tasks(tmp_path, monkeypatch, failure_stage):
+    tasks = ("23", "25", "147")
+    official = dict(layout_version="layout", simulator_contract="contract",
+                    parameter_json_sha256={MEDIUM_PARAMETERS: "medium"})
+    monkeypatch.setattr(tabx_coach_selection, "simulator_identity", lambda: official)
+
+    def screens_for(root, jobs, cutoff, inventories):
+        task = jobs[0]["task_id"]
+        groups = {group: dict(distinct_eligible_weights=0, failed_screens=0, incomplete_runs=[]) for group in "BCD"}
+        screens = [dict(candidate("B", step, mean, wins), task_id=task, snapshot=f"{task}/checkpoints/{step}",
+                        snapshot_manifest_sha256=f"{task}-{step}", screen=stats(mean, wins))
+                   for step, mean, wins in [(32, 10, 3), (40, 5, 2), (48, 0, 0), (56, 1, 0)]]
+        return screens, groups
+
+    monkeypatch.setattr(tabx_coach_selection, "screen_snapshots", screens_for)
+    waiting, acknowledged = {}, []
+
+    def report(request):
+        step = request.get("snapshot", "").rpartition("/")[2]
+        mean, wins = {"": (2, 1), "32": (8, 2), "40": (9, 1), "48": (4, 3)}[step]
+        return dict(request=request, episodes=[
+            dict(seed=seed, is_win=int(index < wins), end_reason=2, return_value=mean)
+            for index, seed in enumerate(request["seeds"])
+        ])
+
+    def recover(request, *, retry_failed):
+        if not request.get("snapshot", "").endswith("/48"):
+            return dict(report=report(request))
+        if failure_stage == "recover":
+            if request["task_id"] == "25":
+                raise TypeError("malformed cache")
+            return dict(report=report(request))
+        if retry_failed:
+            raise TypeError("malformed cache during retry")
+        waiting[EvalQueue.request_id(request)] = request
+        return dict(report=None)
+
+    def notifications(rule, scope):
+        return [dict(request_id=key, version=1,
+                     status="failed" if failure_stage == "retry" and request["task_id"] == "25" else "complete")
+                for key, request in waiting.items()]
+
+    def completed_result(key):
+        if waiting[key]["task_id"] == "25" and failure_stage != "archive":
+            raise TypeError("malformed completed report")
+        return report(waiting[key])
+
+    def acknowledge(notice):
+        acknowledged.append(notice)
+        if waiting[notice["request_id"]]["task_id"] == "25" and failure_stage in ("archive", "complete_and_archive"):
+            raise PermissionError("cannot archive notification")
+
+    queue = SimpleNamespace(request_id=EvalQueue.request_id, recover=recover, notifications=notifications,
+                            completed_result=completed_result, acknowledge=acknowledge,
+                            release_batch=lambda *args: None)
+    worker = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+    monkeypatch.setattr(tabx_coach_selection, "stop_process", lambda _: None)
+    scheduler = SimpleNamespace(queue=queue, root=tmp_path, directory=tmp_path, inventories={},
+                                jobs=[dict(task_id=task) for task in tasks],
+                                training_parameters=lambda job: (dict(tabx_mix_start=0, tabx_mappo_temp_peak=1),),
+                                args=SimpleNamespace(resume=False, poll_seconds=0.01),
+                                spawn_eval_workers=lambda *_: worker,
+                                config=dict(tabx_master_seed=0, tabx_screen_episodes=2, env_args=dict(max_episode_steps=8)),
+                                manifest=dict(rule="hp", batch_id="coach", tasks=tasks, bank_hash="bank",
+                                              task_hashes={task: task for task in tasks},
+                                              identity=dict(confirm_episodes=3, half_review_per_run=1)))
+
+    assert tabx_coach_selection.select_coaches(scheduler) == 0
+    assert [notice["request_id"] for notice in acknowledged] == list(waiting)
+    for task in tasks:
+        selection = read_json(selection_path(tmp_path, task))
+        review, = (item for item in selection["candidates"] if item["role"] == "half_review")
+        if task == "25":
+            assert list(selection["evaluation_errors"]) == [review["confirm_request_id"]]
+            if failure_stage == "archive":
+                assert selection["selected"]["half"] == review
+                assert selection["half_review"]["completed"] == 1
+                assert review["confirmation_error"] == "Notification archive failed (PermissionError): cannot archive notification"
+            else:
+                assert selection["selected"]["half"]["half_source"] == "medium_fallback"
+                assert review["confirmation_error"].startswith("TypeError: malformed")
+        else:
+            assert selection["selected"]["half"] == review
+            assert selection["evaluation_errors"] == {}
+
+
+def test_evaluation_archives_only_current_notices_and_skips_failed_versions(tmp_path):
+    cached = dict(request_id="cached", version=1, status="complete")
+    half = dict(request_id="half", version=1, status="complete")
+    new_version = dict(half, version=2)
+    other_half = dict(request_id="other_half", version=1, status="complete")
+    required = dict(request_id="required", version=1, status="complete")
+    polls = iter([[cached, half], [half, new_version, other_half], [half, required]])
+    acknowledged = []
+
+    def acknowledge(notice):
+        acknowledged.append((notice["request_id"], notice["version"]))
+        if notice == half:
+            raise PermissionError("cannot archive this version")
+
+    queue = SimpleNamespace(request_id=lambda request: request["key"],
+                            recover=lambda request, **_: dict(report="cached report" if request["key"] == "cached" else None),
+                            notifications=lambda *_: next(polls), completed_result=lambda key: f"{key} report",
+                            acknowledge=acknowledge)
+    worker = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+    evaluator = tabx_coach_selection.CoachEvaluation(queue, "hp", "coach", tmp_path, lambda *_: worker,
+                                                     retry_failed=False, poll_seconds=0)
+
+    requests = ({"key": key} for key in ("cached", "half", "other_half"))
+    reports, errors = evaluator.evaluate(requests, allow_request_errors=True)
+    assert reports == {"cached": "cached report", "half": "half report", "other_half": "other_half report"}
+    assert errors == {"half": "Notification archive failed (PermissionError): cannot archive this version"}
+    assert evaluator.evaluate([{"key": "required"}]) == ({"required": "required report"}, {})
+    assert acknowledged == [("cached", 1), ("half", 1), ("half", 2), ("other_half", 1), ("required", 1)]
+
+
+def test_strict_evaluation_raises_archive_failure_for_current_request(tmp_path):
+    def acknowledge(notice):
+        raise PermissionError("cannot archive required notification")
+
+    queue = SimpleNamespace(request_id=lambda request: request["key"], recover=lambda *_, **__: dict(report=None),
+                            notifications=lambda *_: [dict(request_id="required", version=1, status="complete")],
+                            completed_result=lambda key: f"{key} report", acknowledge=acknowledge)
+    worker = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+    evaluator = tabx_coach_selection.CoachEvaluation(queue, "hp", "coach", tmp_path, lambda *_: worker,
+                                                     retry_failed=False, poll_seconds=0)
+    with pytest.raises(PermissionError, match="cannot archive required notification"):
+        evaluator.evaluate([{"key": "required"}])
+
+
+@pytest.mark.parametrize("failure_stage", ["startup", "notifications"])
+def test_optional_evaluation_keeps_results_when_workers_or_notifications_fail(tmp_path, failure_stage):
+    requests = [{"key": key} for key in ("cached", "finished", "remaining")]
+    ready = [{"request_id": "finished", "status": "complete"}]
+
+    def spawn(*args):
+        if failure_stage == "startup":
+            raise OSError("cannot launch")
+        return SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+
+    def notifications(*args):
+        if ready:
+            return [ready.pop()]
+        raise OSError("cannot read queue")
+
+    queue = SimpleNamespace(request_id=lambda request: request["key"],
+                            recover=lambda request, **_: dict(report="loaded" if request["key"] == "cached" else None),
+                            notifications=notifications, completed_result=lambda _: "worker report",
+                            acknowledge=lambda _: None)
+    evaluator = tabx_coach_selection.CoachEvaluation(queue, "hp", "coach", tmp_path, spawn,
+                                                     retry_failed=False, poll_seconds=0)
+    reports, errors = evaluator.evaluate(requests, allow_request_errors=True)
+    assert reports["cached"] == "loaded"
+    if failure_stage == "startup":
+        assert set(reports) == {"cached"} and set(errors) == {"finished", "remaining"}
+        assert all("cannot launch" in error for error in errors.values())
+    else:
+        assert reports["finished"] == "worker report" and set(errors) == {"remaining"}
+        assert "cannot read queue" in errors["remaining"]
 
 
 @pytest.fixture
@@ -236,7 +495,7 @@ def sealed_coach(tmp_path):
 
 
 @pytest.mark.parametrize("schema", SUPPORTED_SCHEMAS)
-def test_collection_reads_only_selected_from_v1_and_v2(sealed_coach, schema):
+def test_collection_reads_only_selected_from_supported_schemas(sealed_coach, schema):
     sealed_coach.selection["schema_version"] = schema
     path, _, jobs, reasons = sealed_coach.load()
     assert path == sealed_coach.path
@@ -265,6 +524,38 @@ def test_collection_returns_published_empty_reasons(sealed_coach):
     selection["missing_reasons"]["half"] = "training_incomplete"
     _, _, jobs, reasons = sealed_coach.load()
     assert not jobs and reasons == selection["missing_reasons"]
+
+
+@pytest.mark.parametrize("tamper", [None, "schema", "tier", "request", "parameters"])
+def test_collection_validates_medium_fallback_without_raw_eval(sealed_coach, tamper):
+    selection = sealed_coach.selection
+    key = EvalQueue.request_id(coach_eval_request(selection, coach_eval_scope("coach"), "coach_confirm", "medium"))
+    medium = dict(stats(4, 0, episodes=1), request_id=key)
+    selection.update(confirm_medium_request_id=key, confirm_reference=dict(medium=medium))
+    fallback = medium_fallback(selection, medium)
+    selection["selected"] = dict(high=selection["selected"]["half"], half=fallback)
+    if tamper == "schema":
+        selection["schema_version"] = SCHEMA_V1
+    elif tamper == "tier":
+        selection["selected"] = dict(high=fallback, half=None)
+    elif tamper == "request":
+        fallback["confirm_request_id"] = "wrong"
+    elif tamper == "parameters":
+        selection["medium_parameter_sha256"] = "wrong"
+    if tamper is not None:
+        with pytest.raises(ValueError, match="Medium fallback|medium_parameter_sha256"):
+            sealed_coach.load()
+        return
+
+    _, digest, jobs, _ = sealed_coach.load()
+    weight_job, medium_job = sorted(jobs, key=lambda job: job["metadata"]["tier"], reverse=True)
+    assert weight_job["snapshot"] == sealed_coach.snapshot
+    assert "snapshot" not in medium_job
+    assert medium_job["excluded_seeds"] == [1, 2]
+    assert medium_job["medium_request"]["seeds"] == [2]
+    assert medium_job["metadata"]["confirm_request_id"] == key
+    assert medium_job["metadata"]["coach_selection_sha256"] == digest
+    assert medium_job["metadata"]["medium_parameter_sha256"] == "medium"
 
 
 @pytest.fixture
@@ -330,7 +621,8 @@ def reselection_batch(tmp_path, monkeypatch):
         path = reports[task, name][0]
         path.rename(path.with_suffix(".hidden"))
 
-    return SimpleNamespace(output=output, run=run, save_report=save_report, remove_report=remove_report, queue=queue,
+    return SimpleNamespace(directory=directory, output=output, run=run, save_report=save_report, remove_report=remove_report,
+                           queue=queue,
                            report_paths={key: path for key, (path, _) in reports.items()})
 
 
@@ -463,17 +755,76 @@ def test_cached_reselection_tries_other_random_cache_after_read_error(reselectio
     assert published["evaluation_errors"] == {}
 
 
+@pytest.mark.parametrize("damage", ["null", "missing_return"])
+@pytest.mark.parametrize("use_backup", [False, True])
+def test_cached_reselection_isolates_invalid_half_review(reselection_batch, damage, use_backup):
+    batch = reselection_batch
+    source = selection_path(batch.directory, "25")
+    selection = read_json(source)
+    selection["schema_version"] = SCHEMA
+    half = selection["candidates"][1]
+    half["role"] = "half_review"
+    if use_backup:
+        half["confirm_request_id"] = "obsolete-optional-id"
+    atomic_json(source, selection)
+
+    path = batch.report_paths["25", "half"]
+    report = read_json(path)
+    if use_backup:
+        request = dict(report["request"], batch_id=coach_eval_scope("coach", ".coach-reselect-v2-"))
+        backup = batch.queue.enqueue(request)
+        atomic_json(batch.queue.result_path(backup), dict(report, request=request))
+    if damage == "null":
+        report = None
+    else:
+        del report["episodes"][0]["return_value"]
+    atomic_json(path, report)
+
+    assert batch.run() == 0
+    updated = read_json(selection_path(batch.output, "25"))
+    assert updated["selected"]["high"]["role"] == "best"
+    assert all(read_json(selection_path(batch.output, "23"))["selected"].values())
+    if use_backup:
+        assert updated["selected"]["half"]["confirm_request_id"] == backup
+        assert updated["evaluation_errors"] == {}
+    else:
+        assert updated["selected"]["half"] is None
+        assert set(updated["evaluation_errors"]) == {path.stem}
+
+
+def test_reselection_half_review_promoted_to_first_round_is_strict(reselection_batch, monkeypatch):
+    batch = reselection_batch
+    source = selection_path(batch.directory, "25")
+    selection = read_json(source)
+    selection["schema_version"] = SCHEMA
+    selection["candidates"][1]["role"] = "half_review"
+    atomic_json(source, selection)
+    atomic_json(batch.report_paths["25", "half"], None)
+    monkeypatch.setattr(tabx_coach_reselection, "read_screen_inventories", lambda *args: ([], {}))
+    monkeypatch.setattr(tabx_coach_reselection, "screen_snapshots",
+                        lambda *args: (selection["candidates"], selection["groups"]))
+
+    with pytest.raises(AttributeError, match="get"):
+        batch.run("25", cached_only=False)
+
+
 @pytest.mark.parametrize("required", ["medium", "best"])
-def test_cached_reselection_keeps_required_summaries_strict(reselection_batch, required):
+@pytest.mark.parametrize("damage", ["null", "missing_return"])
+def test_cached_reselection_keeps_required_reports_strict(reselection_batch, required, damage):
     batch = reselection_batch
     assert batch.run("25") == 0
     published = selection_path(batch.output, "25")
     original = published.read_bytes()
     path = batch.report_paths["25", required]
     report = read_json(path)
-    del report["episodes"][0]["return_value"]
+    if damage == "null":
+        report = None
+        expected_error, match = AttributeError, "get"
+    else:
+        del report["episodes"][0]["return_value"]
+        expected_error, match = KeyError, "return_value"
     atomic_json(path, report)
-    with pytest.raises(KeyError, match="return_value"):
+    with pytest.raises(expected_error, match=match):
         batch.run("25")
     assert published.read_bytes() == original
 

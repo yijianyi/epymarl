@@ -82,6 +82,8 @@ def parser(group):
                             batch_size=32, bc_steps=10000, eval_workers=4)
         parser.add_argument("--confirm-episodes", type=positive_int, default=128,
                             help="Paired held-out evaluation episodes per candidate and baseline")
+        parser.add_argument("--half-review-per-run", type=int, default=5,
+                            help="Maximum additional checkpoint reviews per training run when Half is missing")
         parser.add_argument("--log-root", type=repo_path, help="Separate root for scheduler, training and evaluation logs")
     return parser
 
@@ -140,7 +142,8 @@ def coach_train(args):
               f"tabx_mappo_temp_end_step={args.temp_end_step}"]
     return batch_train(options, scheduler_class=CoachScheduler, job_specs=coach_jobs,
                        job_overrides={"C": mix, "D": mix + warmup},
-                       identity_fields=dict(confirm_episodes=args.confirm_episodes, log_root=args.log_root))
+                       identity_fields=dict(confirm_episodes=args.confirm_episodes,
+                                            half_review_per_run=args.half_review_per_run, log_root=args.log_root))
 
 
 def main(group=None, argv=None):
@@ -155,6 +158,8 @@ def main(group=None, argv=None):
         args.pilot = args.task_list = None
         return collect_parallel(args)
     if group == "coach":
+        if args.half_review_per_run < 0:
+            cli.error("--half-review-per-run must be nonnegative")
         return coach_train(args)
     from tabx_medium_scheduler import MediumScheduler
     from tabx_scheduler import batch_train

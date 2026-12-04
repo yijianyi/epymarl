@@ -148,9 +148,11 @@ python scripts/collect_mappo_medium_coach_data.py \
 
 切换到新调度时用新的 `--batch-id` 启动批次，沿用原 `--demo-root` 和 `--collection-id` 可复用已采集的示范。旧批次的继续运行和 `--resume` 使用该批次绑定的源码版本。
 
-训练批次目录为 `COACH_RUN_ROOT/_batches/hp/<batch>`。其中 `COACH_REPORT.md` 和 `coach_candidates.csv` 汇总候选，`coaches/<task>/coach_selection.json` 的 `selected` 指定正式采集档位。默认纯 PPO 窗口从采样批次起点 `100000` 步开始。每组从初筛提名胜场最高、平均回报最高和 `q_screen` 最接近 0.5 的权重，按权重去重后每个任务最多复核九份。`q_screen` 用同一任务初筛的最低和最高平均回报归一化。初筛回报持平时，对剩余权重按胜场补提一份。候选、随机策略和官方 Medium 对照使用同一套复核环境种子。
+训练批次目录为 `COACH_RUN_ROOT/_batches/hp/<batch>`。其中 `COACH_REPORT.md` 和 `coach_candidates.csv` 汇总候选，`coaches/<task>/coach_selection.json` 的 `selected` 指定正式采集档位。默认纯 PPO 窗口从采样批次起点 `100000` 步开始。每组从初筛提名胜场最高、平均回报最高和 `q_screen` 最接近 0.5 的权重，按权重去重后每个任务第一轮最多复核九份。`q_screen` 用同一任务初筛的最低和最高平均回报归一化。初筛回报持平时，对剩余权重按胜场补提一份。候选、随机策略和官方 Medium 对照使用同一套复核环境种子。
 
 任务的 B/C/D 所有计划训练均须通过完成清单校验。High 取复核胜局严格多于 Medium 且胜局最多的候选，并列优先取环境步数较早的权重。Half 在复核平均回报低于 High 且权重不同的候选中，取最接近回报中点的一份。下界取这些候选的最低平均回报，上界取实际入选 High 的平均回报。只有一个合格候选时，其 `q_confirm=0`，仍可入选。Half 的胜率、回报上下界、中点及 `q_confirm` 是否在 `0.4–0.6` 范围内会写入报告。随机策略的回报供报告对照。
+
+第一轮选出 High 但缺 Half 时，按初筛平均回报从低到高补评尚未复核的不同权重。默认每个训练 run 最多补评 5 份，由批次参数 `--half-review-per-run` 控制，设为 0 可跳过追加复核。High 固定为第一轮结果。补评后仍缺 Half 时，v4 清单用同种子复核过的官方 Medium 发布 `medium_fallback`。清单和报告记录补评进度与兜底原因。兜底档的 HDF5 使用正式采集种子，只记录实际执行的动作。
 
 正式轨迹写入 `COACH_DATA_ROOT/hp/<batch>/<task>/<选档清单哈希前缀>/<high|half>/`。各档的 `manifest.json` 保存实际回报分布与胜率。重复运行会复用通过校验的分片。采集命令追加 `--verify` 可校验整个数据清单，检查实际局数是否等于 `--episodes-per-tier`，并通过下游 `EpisodeBatch` 读取每个分片。
 
@@ -168,7 +170,7 @@ python scripts/collect_mappo_medium_coach_data.py \
   --data-root "$COACH_DATA_ROOT" --episodes-per-tier 500
 ```
 
-复选会读取已有复核对局结果，并用原 `confirm_seeds` 补评缺失的 Medium 和新增候选。可用 `--cached-only` 仅按已有复核结果重选，清单和报告会写入 `reselection-v3-cached`，采集时将 `--selection-dir` 指向相应目录。报告会标注沿用旧口径的初筛 `q_screen`。两种方式均保留原批次的选档文件。采集入口接受 v1、v2 和 v3 清单，按入选快照的封存记录校验引用。已有 HDF5 可用新版入口直接 `--verify`。
+复选会读取已有复核对局结果，并用原 `confirm_seeds` 补评缺失的 Medium 和新增候选。可用 `--cached-only` 仅按已有复核结果重选，清单和报告会写入 `reselection-v3-cached`，采集时将 `--selection-dir` 指向相应目录。报告会标注沿用旧口径的初筛 `q_screen`。两种方式均保留原批次的选档文件。采集入口接受 v1–v4 清单，按封存记录校验入选权重，并核对 Medium 兜底档的配对复核引用及参数指纹。已有 HDF5 可用新版入口直接 `--verify`。指定其他 checkout 时，Medium 兜底仍由新版采集入口执行。
 
 复选缺少 Medium 的配对结果，或已有提名候选却缺少所有候选的复核结果时，该任务保留上次发布的清单，命令返回 `1`。同批证据齐备的任务仍可更新。`--tasks` 只限定本次重算范围，两份汇总始终按批次顺序从复选目录下已有的清单重建。
 
@@ -182,7 +184,7 @@ python fill_coach_missing.py plan "${fill_args[@]}" --tasks 651,657
 python fill_coach_missing.py collect "${fill_args[@]}" --tasks 651,657 --episodes-per-tier 500
 ```
 
-补评时将模式改为 `review`，把 `--tasks` 设为待补评任务，并用 `--extra-per-run` 控制每个 run 的复核数量。补采 Half 的 `selection.json` 保存实际回报上下界、中点和 `q_confirm`。
+补评时将模式改为 `review`，把 `--tasks` 设为待补评任务，并用 `--extra-per-run` 控制每个 run 的复核数量。存在有效 High 和 Medium 配对复核时，若补评仍选不出权重，`review` 会采集 Medium 兜底档。补采的 `selection.json` 记录权重档的回报上下界、中点和 `q_confirm`，或兜底档的配对复核与兜底原因。`plan` 只读取现有统计。
 
 短版可用 `--tasks 25,147`，示范和训练均用 `--episode-limit 8`，示范采 `--episodes 4`。训练额外传入 `--t-max 256 --batch-size 2 --bc-steps 2 --bc-batch-size 2 --mix-decay-steps 32 --temp-peak-step 16 --temp-end-step 64 --save-model-interval 32 --screen-episodes 4 --confirm-episodes 8`。为短版使用单独的目录和批次 ID。
 

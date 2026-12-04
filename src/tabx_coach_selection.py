@@ -14,8 +14,9 @@ from tabx_storage import SEED_PROTOCOL, atomic_json, read_json, sealed_snapshot_
 
 SCHEMA_V1 = "tabx-coach-selection-1"
 SCHEMA_V2 = "tabx-coach-selection-2"
-SCHEMA = "tabx-coach-selection-3"
-SUPPORTED_SCHEMAS = (SCHEMA_V1, SCHEMA_V2, SCHEMA)
+SCHEMA_V3 = "tabx-coach-selection-3"
+SCHEMA = "tabx-coach-selection-4"
+SUPPORTED_SCHEMAS = (SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA)
 QUALITY_RANGE = (0.4, 0.6)
 SCREEN_Q_BASIS = "screen_min_to_max"
 LEGACY_SCREEN_Q_BASIS = "legacy_random_to_screen_max"
@@ -23,7 +24,7 @@ CONFIRM_Q_BASIS = "lowest_eligible_return_to_selected_high"
 MEDIUM_PARAMETERS = "src/tabx/heuristic_policy/parameters/medium.json"
 EVAL_FIELDS = ("task_id", "task_hash", "bank_hash", "rule", "episode_limit", "official_tabx", "seed_protocol")
 CHECKPOINT_FIELDS = ("run_id", "snapshot", "checkpoint_hash", "snapshot_manifest_sha256")
-RANDOM_REPORT_ERRORS = (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError)
+REPORT_ERRORS = (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError)
 CANDIDATE_FIELDS = ("task_id", "group", "role", "train_seed", "run_id", "t_env", "snapshot",
                     "checkpoint_hash", "critic_sha256", "snapshot_manifest_sha256", "training_complete_sha256",
                     "screen_request_id", "confirm_request_id", "screen_mean", "confirm_mean", "q_screen", "q_screen_basis",
@@ -125,6 +126,22 @@ def screen_candidates(screens, groups, random_stats=None):
     return candidates, reference
 
 
+def nominate_half_reviews(selection, screens, per_run):
+    seen = {item["checkpoint_hash"] for item in selection["candidates"]}
+    seen.add(selection["selected"]["high"]["checkpoint_hash"])
+    counts = defaultdict(int)
+    reference = selection["screen_reference"]
+    gap = reference["gap"]
+    for item in sorted(screens, key=lambda item: (item["screen"]["mean_return"], *by_wins(item, "screen"))):
+        weight, run = item["checkpoint_hash"], item["run_id"]
+        if weight in seen or counts[run] >= per_run:
+            continue
+        seen.add(weight)
+        counts[run] += 1
+        q = (item["screen"]["mean_return"] - reference["low_mean_return"]) / gap if gap else None
+        yield dict(item, role="half_review", q_screen=q, q_screen_basis=SCREEN_Q_BASIS)
+
+
 def choose_half(measured, high):
     high_return = high["confirm"]["mean_return"]
     eligible = [item for item in measured if item["checkpoint_hash"] != high["checkpoint_hash"]
@@ -142,6 +159,12 @@ def half_quality(candidate, reference):
     return (candidate["confirm"]["mean_return"] - low) / (high - low)
 
 
+def medium_fallback(selection, medium):
+    return dict(policy_type="medium", half_source="medium_fallback", selected_tier="half", collectable=True,
+                confirm_request_id=selection["confirm_medium_request_id"], confirm=medium, q_confirm=None,
+                half_in_range=None)
+
+
 def confirm_selection(candidates, medium, random_stats, *, training_incomplete=False):
     measured = [item for item in candidates if item.get("confirm") and (
         medium is None or item["confirm"]["episodes"] == medium["episodes"])]
@@ -155,7 +178,8 @@ def confirm_selection(candidates, medium, random_stats, *, training_incomplete=F
             difference = stats["wins"] - medium["wins"]
             comparison = "above_medium" if difference > 0 else "tied_medium" if difference == 0 else "below_medium"
             item.update(medium_comparison=comparison, win_rate_diff_pp=100 * difference / medium["episodes"])
-    eligible = [item for item in measured if item["medium_comparison"] == "above_medium"]
+    eligible = [item for item in measured if item["medium_comparison"] == "above_medium"
+                and item.get("role") != "half_review"]
     selected = dict(high=None, half=None)
     if training_incomplete:
         reason = "training_incomplete"
@@ -240,34 +264,71 @@ class CoachEvaluation:
         self.worker = None
         self.stopping = False
 
-    def evaluate(self, requests):
+    def evaluate(self, requests, *, allow_request_errors=False):
         pending, results, errors = {}, {}, {}
         retry = set()
+        request_ids = set()
+        failed_acks = set()
         for request in requests:
             key = self.queue.request_id(request)
-            recovered = self.queue.recover(request, retry_failed=self.retry_failed)
+            request_ids.add(key)
+            try:
+                recovered = self.queue.recover(request, retry_failed=self.retry_failed)
+            except REPORT_ERRORS as error:
+                if not allow_request_errors:
+                    raise
+                errors[key] = f"{type(error).__name__}: {error}"
+                continue
             if recovered["report"] is None:
                 pending[key] = request
             else:
                 results[key] = recovered["report"]
         if pending and self.worker is None:
-            self.worker = self.spawn_workers(self.scope, "coach-eval-workers.log")
-            atomic_json(self.runtime, dict(pid=self.worker.pid, process_start=process_identity(self.worker.pid)))
+            try:
+                self.worker = self.spawn_workers(self.scope, "coach-eval-workers.log")
+                atomic_json(self.runtime, dict(pid=self.worker.pid, process_start=process_identity(self.worker.pid)))
+            except (*REPORT_ERRORS, RuntimeError) as error:
+                if not allow_request_errors:
+                    raise
+                errors.update(dict.fromkeys(pending, f"Coach worker startup failed ({type(error).__name__}): {error}"))
+                return results, errors
         while pending and not self.stopping:
-            for notice in self.queue.notifications(self.rule, self.scope):
+            try:
+                notices = self.queue.notifications(self.rule, self.scope)
+            except (*REPORT_ERRORS, RuntimeError) as error:
+                if not allow_request_errors:
+                    raise
+                errors.update(dict.fromkeys(pending, f"Cannot read coach evaluation notifications ({type(error).__name__}): {error}"))
+                break
+            for notice in notices:
                 key = notice["request_id"]
+                if key not in request_ids:
+                    continue
+                notice_id = (key, notice.get("version"))
+                if notice_id in failed_acks:
+                    continue
                 if key in pending:
-                    if notice["status"] == "complete":
-                        results[key] = self.queue.completed_result(key)
-                        del pending[key]
-                    elif key not in retry:
-                        retry.add(key)
-                        self.queue.recover(pending[key], retry_failed=True)
-                        continue
-                    else:
-                        errors[key] = notice["error"]
-                        del pending[key]
-                self.queue.acknowledge(notice)
+                    try:
+                        if notice["status"] == "complete":
+                            results[key] = self.queue.completed_result(key)
+                        elif key not in retry:
+                            retry.add(key)
+                            self.queue.recover(pending[key], retry_failed=True)
+                            continue
+                        else:
+                            errors[key] = notice["error"]
+                    except REPORT_ERRORS as error:
+                        if not allow_request_errors:
+                            raise
+                        errors[key] = f"{type(error).__name__}: {error}"
+                    del pending[key]
+                try:
+                    self.queue.acknowledge(notice)
+                except REPORT_ERRORS as error:
+                    if not allow_request_errors:
+                        raise
+                    failed_acks.add(notice_id)
+                    errors.setdefault(key, f"Notification archive failed ({type(error).__name__}): {error}")
             if not pending:
                 break
             if self.worker.poll() is not None:
@@ -298,6 +359,7 @@ def select_coaches(scheduler):
     episode_limit = scheduler.config["env_args"]["max_episode_steps"]
     screen_count = scheduler.config["tabx_screen_episodes"]
     confirm_count = manifest["identity"]["confirm_episodes"]
+    half_review_per_run = manifest["identity"]["half_review_per_run"]
     master_seed = scheduler.config["tabx_master_seed"]
     official = simulator_identity()
     cutoff = pure_ppo_start(scheduler.training_parameters(job)[0] for job in scheduler.jobs)
@@ -308,7 +370,7 @@ def select_coaches(scheduler):
     handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         evaluation.prepare()
-        selections, confirm_requests, random_requests = {}, {}, {}
+        selections, screens_by_task, confirm_requests, random_requests = {}, {}, {}, {}
         for task in manifest["tasks"]:
             task_hash = manifest["task_hashes"][task]
             screen_seeds = [stable_seed(task_hash, master_seed, "screen", i) for i in range(screen_count)]
@@ -319,6 +381,7 @@ def select_coaches(scheduler):
                             seed_protocol=SEED_PROTOCOL)
             jobs = [job for job in scheduler.jobs if job["task_id"] == task]
             screens, groups = screen_snapshots(scheduler.root, jobs, cutoff, scheduler.inventories)
+            screens_by_task[task] = screens
             candidates, reference = screen_candidates(screens, groups)
             selection = dict(schema_version=SCHEMA, batch_id=manifest["batch_id"],
                              **protocol, medium_parameter_sha256=official["parameter_json_sha256"][MEDIUM_PARAMETERS],
@@ -350,17 +413,38 @@ def select_coaches(scheduler):
         failed = bool(errors) or any(reports.get(key) is None for key in confirm_requests)
         if evaluation.stopping:
             return 130
+        half_requests = {}
+        for task, selection in selections.items():
+            finalize_selection(selection, reports, errors, allow_medium_fallback=False)
+            if selection["selected"]["high"] is None or selection["selected"]["half"] is not None:
+                continue
+            for item in nominate_half_reviews(selection, screens_by_task[task], half_review_per_run):
+                payload = coach_eval_request(selection, evaluation.scope, "coach_confirm", "coach_checkpoint", item)
+                key = queue.request_id(payload)
+                half_requests[key] = payload
+                item["confirm_request_id"] = key
+                selection["candidates"].append(item)
+        if half_requests:
+            print(f"[COACH] Evaluating {len(half_requests)} supplemental Half requests", flush=True)
+            half_results, half_errors = evaluation.evaluate(half_requests.values(), allow_request_errors=True)
+            reports.update(half_results)
+            errors.update(half_errors)
+            for key in half_requests:
+                if reports.get(key) is None:
+                    errors.setdefault(key, "Half review result is missing")
+        if evaluation.stopping:
+            return 130
         print(f"[COACH] Evaluating {len(random_requests)} random policy comparisons", flush=True)
         try:
             random_results, random_errors = evaluation.evaluate(random_requests.values())
-        except (*RANDOM_REPORT_ERRORS, RuntimeError) as error:
+        except (*REPORT_ERRORS, RuntimeError) as error:
             random_results, random_errors = {}, dict.fromkeys(random_requests, str(error))
         reports.update(random_results)
         errors.update(random_errors)
         if evaluation.stopping:
             return 130
         for task, selection in selections.items():
-            finalize_selection(selection, reports, errors)
+            finalize_selection(selection, reports, errors, allow_medium_fallback=True)
             atomic_json(selection_path(scheduler.directory, task), selection)
         write_coach_reports(scheduler.directory, manifest["tasks"])
         print(f"[COACH] Report: {scheduler.directory / 'COACH_REPORT.md'}", flush=True)
@@ -383,12 +467,12 @@ def random_summary(key, reports, errors):
         return None
     try:
         return summary(key, reports)
-    except RANDOM_REPORT_ERRORS as error:
+    except REPORT_ERRORS as error:
         errors[key] = f"Invalid random report ({type(error).__name__}): {error}"
         return None
 
 
-def finalize_selection(selection, reports, errors):
+def finalize_selection(selection, reports, errors, *, allow_medium_fallback=False):
     medium_key = selection["confirm_medium_request_id"]
     random_key = selection["confirm_uniform_legal_request_id"]
     screen = selection["screen_reference"]
@@ -400,11 +484,27 @@ def finalize_selection(selection, reports, errors):
     for item in selection["candidates"]:
         key = item["confirm_request_id"]
         task_keys.append(key)
-        item.update(confirm=summary(key, reports, item["t_env"]), confirmation_error=errors.get(key))
+        try:
+            confirm = summary(key, reports, item["t_env"])
+        except REPORT_ERRORS as error:
+            if item.get("role") != "half_review":
+                raise
+            errors[key] = f"Invalid Half review report ({type(error).__name__}): {error}"
+            confirm = None
+        item.update(confirm=confirm, confirmation_error=errors.get(key))
     groups = selection["groups"].values()
     random_stats = random_summary(random_key, reports, errors)
     selected, reasons, reference = confirm_selection(selection["candidates"], summary(medium_key, reports), random_stats,
                                                      training_incomplete=any(info["incomplete_runs"] for info in groups))
+    if allow_medium_fallback:
+        reviews = [item for item in selection["candidates"] if item["role"] == "half_review"]
+        completed = sum(item["confirm"] is not None for item in reviews)
+        fallback_reason = None
+        if selected["high"] is not None and selected["half"] is None:
+            fallback_reason = "half_review_incomplete" if completed < len(reviews) else reasons["half"]
+            selected["half"] = medium_fallback(selection, reference["medium"])
+            reasons["half"] = None
+        selection["half_review"] = dict(submitted=len(reviews), completed=completed, fallback_reason=fallback_reason)
     diagnostics = []
     if screen["random"] is None:
         diagnostics.append("missing_screen_random")
@@ -427,6 +527,11 @@ def write_coach_reports(directory, tasks):
         medium, random_stats, half = (reference[key] for key in ("medium", "random", "half"))
         if medium:
             lines.extend([f"Medium vs Medium won {medium['wins']}/{medium['episodes']} held-out episodes.", ""])
+        review = selection.get("half_review")
+        if review and (review["submitted"] or review["fallback_reason"]):
+            lines.extend([f"Half reviews completed {review['completed']}/{review['submitted']} requests.", ""])
+        if review and review["fallback_reason"] is not None:
+            lines.extend([f"Half uses `medium_fallback` ({review['fallback_reason']}).", ""])
         if random_stats:
             lines.extend([f"Random policy mean confirmation return was {random_stats['mean_return']:.6g}.", ""])
         if half is not None:

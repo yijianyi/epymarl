@@ -102,22 +102,30 @@ def rollout(runner, seed, recorder=None):
                 elapsed_seconds=time.monotonic() - started)
 
 
+def build_heuristic_rollout(request, bank, tabx_root):
+    from envs.tabx_wrapper import TABXWrapper
+    from tabx_expert import HeuristicTeacher, UniformLegalPolicy, teacher_rollout
+
+    env = TABXWrapper(request["task_id"], task_bank=bank, timeout_rule=request["rule"], tabx_root=tabx_root,
+                      max_episode_steps=request["episode_limit"], expected_bank_hash=request["bank_hash"],
+                      expected_task_hash=request["task_hash"])
+    try:
+        policy = HeuristicTeacher(env, "medium") if request["request_type"] == "medium" else UniformLegalPolicy(env)
+
+        def sample(seed, recorder=None):
+            return teacher_rollout(env, policy, seed, recorder, include_labels=False)
+
+        return sample, env.get_env_info(), env.get_layout_info(), env.close
+    except BaseException:
+        env.close()
+        raise
+
+
 def build_evaluation(request, root, bank, tabx_root):
     from tabx_storage import file_sha256, read_json, resolve_under
 
     if request.get("request_type") in ("medium", "uniform_legal"):
-        from envs.tabx_wrapper import TABXWrapper
-        from tabx_expert import HeuristicTeacher, UniformLegalPolicy, teacher_rollout
-
-        env = TABXWrapper(request["task_id"], task_bank=bank, timeout_rule=request["rule"], tabx_root=tabx_root,
-                          max_episode_steps=request["episode_limit"], expected_bank_hash=request["bank_hash"],
-                          expected_task_hash=request["task_hash"])
-        try:
-            policy = HeuristicTeacher(env) if request["request_type"] == "medium" else UniformLegalPolicy(env)
-            return lambda seed: teacher_rollout(env, policy, seed), env.get_env_info(), env.get_layout_info(), env.close
-        except BaseException:
-            env.close()
-            raise
+        return build_heuristic_rollout(request, bank, tabx_root)
 
     snapshot = resolve_under(root, request["snapshot"])
     manifest_path = snapshot / "manifest.json"
@@ -334,15 +342,25 @@ def load_tiers(root, path, rule):
 
 
 def collect_tier(args, target, metadata, snapshot, desired, *, outcome_metrics=False, check_epymarl_source=True):
+    def open_rollout():
+        runner = build_rollout(snapshot, args.bank, args.rule, args.tabx_root,
+                               check_epymarl_source=check_epymarl_source)
+        metadata["episode_limit"] = runner.episode_limit
+        return lambda seed, recorder: rollout(runner, seed, recorder), runner.close_env
+
+    keys = ("task_hash", "timeout_rule", "tier", "checkpoint_hash", "tiers_hash")
+    if outcome_metrics:
+        keys += ("episode_limit", "run_id", "seed_protocol")
+    expected = {key: metadata[key] for key in keys}
+    return collect_rollouts(args, target, metadata, desired, open_rollout, expected, outcome_metrics=outcome_metrics)
+
+
+def collect_rollouts(args, target, metadata, desired, open_rollout, expected, *, outcome_metrics=False):
     from tabx_dataset import EpisodeRecorder, verify_shard, write_shard
     from tabx_storage import atomic_json, file_sha256, read_json
     import hashlib
 
     with collection_lock(target):
-        keys = ("task_hash", "timeout_rule", "tier", "checkpoint_hash", "tiers_hash")
-        expected = {key: metadata[key] for key in keys}
-        if outcome_metrics:
-            expected.update({key: metadata[key] for key in ("episode_limit", "run_id", "seed_protocol")})
         manifest_path = target / "manifest.json"
         registered = {entry["path"]: entry["sha256"] for entry in read_json(manifest_path)["shards"]} if manifest_path.exists() else {}
         complete, outcomes, shards = set(), [], []
@@ -360,20 +378,18 @@ def collect_tier(args, target, metadata, snapshot, desired, *, outcome_metrics=F
             outcomes.extend(verified.get("outcomes", []))
             shards.append(dict(path=path.name, sha256=digest, bytes=path.stat().st_size))
         missing = [seed for seed in desired if seed not in complete]
-        runner = None
+        close = None
         started = time.monotonic()
         steps = 0
         try:
             if missing:
-                runner = build_rollout(snapshot, args.bank, args.rule, args.tabx_root,
-                                       check_epymarl_source=check_epymarl_source)
-                metadata["episode_limit"] = runner.episode_limit
+                sample, close = open_rollout()
             for start in range(0, len(missing), args.shard_episodes):
                 episodes = []
                 seeds = missing[start:start + args.shard_episodes]
                 for seed in seeds:
                     recorder = EpisodeRecorder()
-                    result = rollout(runner, seed, recorder)
+                    result = sample(seed, recorder)
                     steps += result["length"]
                     episodes.append(recorder.episode)
                 name = hashlib.sha256(json.dumps(seeds).encode()).hexdigest()[:20] + ".h5"
@@ -392,8 +408,8 @@ def collect_tier(args, target, metadata, snapshot, desired, *, outcome_metrics=F
             atomic_json(manifest_path, collection)
             return collection
         finally:
-            if runner is not None:
-                runner.close_env()
+            if close is not None:
+                close()
 
 
 def configure_collection(args, root):
@@ -429,6 +445,9 @@ def verify_collection_tier(directory, metadata, desired_seeds, expected_episodes
     from tabx_storage import file_sha256, read_json
 
     collection = read_json(directory / "manifest.json")
+    for key, value in metadata.items():
+        if collection["metadata"].get(key) != value:
+            raise ValueError(f"Collection metadata mismatch: {key}")
     seeds, hashes, steps, size, outcomes = set(), [], 0, 0, []
     shards = sorted(directory.glob("*.h5"))
     published = {entry["path"]: entry for entry in collection["shards"]}

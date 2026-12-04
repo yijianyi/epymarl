@@ -11,10 +11,11 @@ import sys
 REPOSITORY = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPOSITORY / "src"))
 
-from tabx_coach_collection import run_collection_job
+from tabx_coach_collection import medium_collection_job, run_collection_job
 from tabx_coach_runtime import add_training_runtime_options, run_training_collection, run_training_review, training_runtime
-from tabx_coach_selection import (MEDIUM_PARAMETERS, SUPPORTED_SCHEMAS, by_wins, choose_half, coach_eval_request,
-                                 eligible_snapshot, half_quality, in_half_range, selection_path)
+from tabx_coach_selection import (MEDIUM_PARAMETERS, REPORT_ERRORS, SUPPORTED_SCHEMAS, by_wins, choose_half,
+                                 coach_eval_request, eligible_snapshot, half_quality, in_half_range, medium_fallback,
+                                 selection_path)
 from tabx_medium_cli import positive_int
 from tabx_pipeline import collection_lock
 from tabx_reporting import evaluation_summary, read_csv
@@ -70,6 +71,7 @@ def review_checkpoint(args, selection, candidate, runtime):
 
 def add_reviews(args, selection, candidates, high, runtime):
     seen = {item["checkpoint_hash"] for item in candidates} | {high["checkpoint_hash"]}
+    review = dict(submitted=0, completed=0)
     for relative in sorted({item["run"] for item in selection["candidates"]}):
         run_dir = resolve_under(args.root, relative)
         run = read_json(run_dir / "manifest.json")
@@ -95,12 +97,19 @@ def add_reviews(args, selection, candidates, high, runtime):
                         run_id=run["run_id"], group=run["group"], train_seed=run["train_seed"],
                         checkpoint_hash=actor_hash, critic_sha256=manifest["critic_sha256"],
                         snapshot_manifest_sha256=file_sha256(manifest_path), training_complete_sha256=completion_hash)
-            item["confirm"] = review_checkpoint(args, selection, item, runtime)
-            candidates.append(item)
             seen.add(actor_hash)
             added += 1
+            review["submitted"] += 1
+            try:
+                item["confirm"] = review_checkpoint(args, selection, item, runtime)
+            except (*REPORT_ERRORS, RuntimeError) as error:
+                print(f"CPU review failed: {selection['task_id']} {snapshot} ({error})", file=sys.stderr, flush=True)
+            else:
+                candidates.append(item)
+                review["completed"] += 1
             if added == args.extra_per_run:
                 break
+    return review
 
 
 def supplement(args, selection, runtime=None):
@@ -125,7 +134,8 @@ def supplement(args, selection, runtime=None):
         raise ValueError(f"Incompatible confirmation results for task {selection['task_id']}")
 
     if high is None:
-        winners = [item for item in candidates if item["confirm"]["wins"] > medium["wins"]]
+        winners = [item for item in candidates if item.get("role") != "half_review"
+                   and item["confirm"]["wins"] > medium["wins"]]
         if not winners:
             if missing_high:
                 yield "high", None, "no confirmed candidate beats Medium"
@@ -143,8 +153,13 @@ def supplement(args, selection, runtime=None):
         if half is not None:
             print(f"{selection['task_id']} Half is ready from existing confirmations; use collect", flush=True)
             return
-        add_reviews(args, selection, candidates, high, runtime)
+        review = add_reviews(args, selection, candidates, high, runtime)
         half, reference = choose_half(candidates, high)
+        if half is None and medium is not None:
+            reason = ("half_review_incomplete" if review["completed"] < review["submitted"]
+                      else "no_distinct_candidate_with_lower_return")
+            yield "half", medium_fallback(selection, medium), dict(review, fallback_reason=reason)
+            return
     if half is None:
         yield "half", None, "no distinct checkpoint below High in mean return"
         return
@@ -153,7 +168,7 @@ def supplement(args, selection, runtime=None):
         reference, rule="nearest to the midpoint of lowest eligible return and selected High", q_confirm=q)
 
 
-def collect(args, selection, path, selection_hash, tier, item, reference, runtime):
+def checkpoint_collection_job(args, selection, tier, item, digest):
     snapshot = resolve_under(args.root, item["snapshot"])
     run_dir = resolve_under(args.root, item["run"])
     complete_path = run_dir / "training_complete.json"
@@ -180,13 +195,6 @@ def collect(args, selection, path, selection_hash, tier, item, reference, runtim
     if read_json(snapshot / "config.json")["env_args"]["max_episode_steps"] != selection["episode_limit"]:
         raise ValueError(f"Checkpoint episode limit differs from selection: {snapshot}")
 
-    record = dict(batch_id=args.batch, task_id=selection["task_id"], tier=tier, checkpoint=item, reference=reference,
-                  source_selection=str(path.relative_to(args.root)), source_selection_sha256=selection_hash)
-    encoded = (json.dumps(record, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
-    digest = hashlib.sha256(encoded).hexdigest()
-    directory = args.data_root / args.rule / args.batch / selection["task_id"] / digest[:16]
-    atomic_json(directory / "selection.json", record)
-
     fields = (*IDENTITY, "episode_limit", "seed_protocol", "layout_version", "simulator_contract", "official_tabx")
     metadata = {key: selection[key] for key in fields}
     metadata.update(tier=tier, timeout_rule=args.rule, run_id=item["run_id"], group=item["group"],
@@ -195,9 +203,25 @@ def collect(args, selection, path, selection_hash, tier, item, reference, runtim
                     training_complete_sha256=item["training_complete_sha256"], action_selection="greedy",
                     evaluation_epsilon=0.0, collection_phase="coach_collect", provenance=run["provenance"],
                     native_shape=run["native_shape"], tier_metrics=item, medium_reference=selection["confirm_reference"]["medium"])
-    job = dict(snapshot=snapshot, metadata=metadata, master_seed=selection["master_seed"],
-               excluded_seeds=selection["screen_seeds"] + selection["confirm_seeds"])
-    if runtime is None:
+    return dict(snapshot=snapshot, metadata=metadata, master_seed=selection["master_seed"],
+                excluded_seeds=selection["screen_seeds"] + selection["confirm_seeds"])
+
+
+def collect(args, selection, path, selection_hash, tier, item, reference, runtime):
+    record = dict(batch_id=args.batch, task_id=selection["task_id"], tier=tier, reference=reference,
+                  source_selection=str(path.relative_to(args.root)), source_selection_sha256=selection_hash)
+    is_medium = item.get("policy_type") == "medium"
+    record["policy" if is_medium else "checkpoint"] = item
+    encoded = (json.dumps(record, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+    digest = hashlib.sha256(encoded).hexdigest()
+    directory = args.data_root / args.rule / args.batch / selection["task_id"] / digest[:16]
+    output = directory / "selection.json"
+    if is_medium:
+        job = medium_collection_job(selection, item, str(output.relative_to(args.data_root)), digest)
+    else:
+        job = checkpoint_collection_job(args, selection, tier, item, digest)
+    atomic_json(output, record)
+    if runtime is None or is_medium:
         run_collection_job(args, directory / tier, job)
     else:
         run_training_collection(runtime, args, directory / tier, job)
@@ -253,7 +277,8 @@ def main(argv=None):
                     continue
                 q = item.get("q_confirm")
                 q_text = "—" if q is None else f"{q:.6f}"
-                print(f"{task} {tier.capitalize()}: {item['group']} / {item['t_env']}  q={q_text}", flush=True)
+                source = "medium_fallback" if item.get("policy_type") == "medium" else f"{item['group']} / {item['t_env']}"
+                print(f"{task} {tier.capitalize()}: {source}  q={q_text}", flush=True)
                 if args.mode != "plan":
                     collect(args, selection, path, selection_hash, tier, item, reference, runtime)
                 ready[tier] += 1
