@@ -13,9 +13,7 @@ from tabx_dataset import MAICC_EXTENSION, MAICC_REFERENCE_HARD_MODES, episodes_t
 from tabx_storage import file_sha256, read_json, runtime_versions, simulator_identity, validate_snapshot
 
 
-def replay_environment(metadata, bank):
-    from envs.tabx_wrapper import TABXWrapper
-
+def validate_replay_environment(metadata):
     recorded = metadata.get("official_tabx") or metadata.get("provenance", {}).get("tabx")
     if not recorded:
         raise ValueError("H5 lacks simulator provenance required for replay")
@@ -28,16 +26,24 @@ def replay_environment(metadata, bank):
     for key in ("jax", "jaxlib"):
         if versions.get(key) and versions[key] != local[key]:
             raise ValueError(f"H5 replay requires {key}={versions[key]}, found {local[key]}")
+
+
+def replay_environment(metadata, bank):
+    from envs.tabx_wrapper import TABXWrapper
+
+    validate_replay_environment(metadata)
     return TABXWrapper(metadata["task_id"], task_bank=bank, timeout_rule=metadata["timeout_rule"],
                        max_episode_steps=metadata["episode_limit"], expected_task_hash=metadata["task_hash"],
                        expected_bank_hash=metadata["bank_hash"])
 
 
-def _reference_config(snapshot, task_manifest, rule, hard):
+def validate_reference_snapshot(snapshot, task_manifest, rule, hard, *, expected_checkpoint=None):
     if hard not in MAICC_REFERENCE_HARD_MODES:
         raise ValueError(f"Unsupported reference hard-label mode: {hard}")
     snapshot = Path(snapshot)
     manifest = validate_snapshot(snapshot, task_manifest, rule, check_epymarl_source=False)
+    if expected_checkpoint is not None and manifest["agent_sha256"] != expected_checkpoint:
+        raise ValueError(f"High checkpoint SHA-256 mismatch: {snapshot / 'agent.th'}")
     config = read_json(snapshot / "config.json")
     if config["env"] != "tabx" or config["runner"] != "episode":
         raise ValueError("Reference snapshot must use the TABX episode runner")
@@ -56,14 +62,14 @@ def _reference_config(snapshot, task_manifest, rule, hard):
     return config, reference
 
 
-def reference_policy(snapshot, task_manifest, rule, *, hard="argmax", env=None):
+def reference_policy(snapshot, task_manifest, rule, *, hard="argmax", env=None, validated=None):
     """Label action-time frames with a recurrent RL policy and optional Advanced teacher."""
     import torch
     from components.batch_schema import build_batch_schema
     from components.episode_buffer import EpisodeBatch
     from controllers import REGISTRY
 
-    config, reference = _reference_config(snapshot, task_manifest, rule, hard)
+    config, reference = validated if validated is not None else validate_reference_snapshot(snapshot, task_manifest, rule, hard)
     teacher = None
     if hard == "heuristic_advanced":
         from tabx_expert import HeuristicTeacher
@@ -133,7 +139,7 @@ def _reward_config(module_path):
 def collection_provenance(settings, metadata):
     """Resolve the requested provenance in the runtime used for collection."""
     reward_module, snapshot, hard = settings
-    _, reference = _reference_config(snapshot, metadata, metadata["timeout_rule"], hard)
+    _, reference = validate_reference_snapshot(snapshot, metadata, metadata["timeout_rule"], hard)
     _, _, reward = _reward_config(reward_module)
     return dict(version=MAICC_EXTENSION, reference=reference, individual_reward=reward)
 

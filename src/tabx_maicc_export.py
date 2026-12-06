@@ -1,6 +1,7 @@
 """Export validated TABX H5 episodes as MAICC env-centric records."""
 
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -92,10 +93,16 @@ def iter_episodes(shards, layout):
 
 
 def behavior_mapping(path, metadata):
+    return validate_behavior_mapping(read_json(path), metadata)
+
+
+def validate_behavior_mapping(mapping, metadata):
     checkpoint = metadata.get("checkpoint_hash")
     if not checkpoint:
         raise ValueError("H5 metadata lacks the actual behavior checkpoint_hash")
-    entry = read_json(path).get(checkpoint)
+    if not isinstance(mapping, dict):
+        raise ValueError("Policy mapping must be a JSON object keyed by checkpoint SHA-256")
+    entry = mapping.get(checkpoint)
     if not isinstance(entry, dict):
         raise ValueError(f"Policy mapping lacks behavior checkpoint {checkpoint}")
     policy_id = entry.get("policy_id")
@@ -228,7 +235,16 @@ def write_record(task_dir, arrays, meta):
     validate_record(arrays, meta)
     destination = task_dir / f"record-{meta['record_id']:06d}"
     if destination.exists():
-        if (read_json(destination / "meta.json") != meta
+        previous = read_json(destination / "meta.json")
+        old_segments = previous.get("segments", ())
+        if len(old_segments) == len(meta["segments"]):
+            # The verified source digest identifies a segment across directory moves.
+            previous = dict(previous, segments=[
+                dict(old, source_shard=new["source_shard"])
+                if new.get("source_sha256") and old.get("source_sha256") == new["source_sha256"] else old
+                for old, new in zip(old_segments, meta["segments"])
+            ])
+        if (previous != meta
                 or {p.name for p in destination.iterdir()} != {f"{name}.npy" for name in FIELDS} | {"meta.json"}):
             raise FileExistsError(f"Existing MAICC record differs: {destination}")
         for name, expected in arrays.items():
@@ -255,7 +271,7 @@ def write_record(task_dir, arrays, meta):
 
 def export_records(shards, metadata, layout, behavior, output_root, task_index, *,
                    record_steps=3000, packing="prefix", max_records=None,
-                   env=None, reward=None, reference=None, provenance=None):
+                   env=None, reward=None, reference=None, provenance=None, progress=None, inputs=None):
     if record_steps < 1 or (max_records is not None and max_records < 1) or task_index < 0:
         raise ValueError("Check record step count, record limit and task index")
     if packing not in ("prefix", "whole-episodes"):
@@ -289,6 +305,8 @@ def export_records(shards, metadata, layout, behavior, output_root, task_index, 
         write_record(task_dir, arrays, meta)
         record_id += 1
         written += size
+        if progress is not None:
+            progress.update(records=record_id, written_timesteps=written, dropped_episode_tail_timesteps=dropped)
         size = 0
         chunks.clear()
         segments.clear()
@@ -321,5 +339,181 @@ def export_records(shards, metadata, layout, behavior, output_root, task_index, 
                       record_steps=record_steps, records=record_id, source_timesteps=total,
                       written_timesteps=written, dropped_episode_tail_timesteps=dropped,
                       unprocessed_timesteps=total - written - dropped)
-        atomic_json(task_dir / "export_report.json", report)
+        saved = report
+        if inputs is not None:
+            saved = dict(report, input_checksums=inputs, input_fingerprint=_content_fingerprint(inputs),
+                         output_checksums=_output_checksums(task_dir, record_id, complete=not report["unprocessed_timesteps"]))
+        atomic_json(task_dir / "export_report.json", saved)
     return report
+
+
+def _fingerprint(inputs):
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _content_fingerprint(inputs, *, legacy_task_id=None):
+    content = dict(inputs)
+    content["version"] = 2
+    content.setdefault("task_id", legacy_task_id)
+    content.pop("manifest_sha256", None)
+    content["shards"] = [shard["sha256"] for shard in inputs["shards"]]
+    if "reference" in content:
+        content["reference"] = {key: value for key, value in inputs["reference"].items() if key != "manifest_sha256"}
+    return _fingerprint(content)
+
+
+def _output_checksums(task_dir, count, *, complete=True):
+    expected = [f"record-{record_id:06d}" for record_id in range(count)]
+    if complete and {path.name for path in task_dir.glob("record-*")} != set(expected):
+        raise ValueError(f"Unexpected MAICC record directories: {task_dir}")
+    filenames = sorted({"meta.json", *(f"{name}.npy" for name in FIELDS)})
+    checksums = {}
+    for name in expected:
+        record = task_dir / name
+        if sorted(path.name for path in record.iterdir()) != filenames:
+            raise ValueError(f"Invalid MAICC record files: {record}")
+        for filename in filenames:
+            checksums[f"{name}/{filename}"] = file_sha256(record / filename)
+    return checksums
+
+
+def _reuse_complete_report(task_dir, inputs, source_timesteps):
+    report_path = task_dir / "export_report.json"
+    if not report_path.is_file():
+        return None
+    with collection_lock(task_dir):
+        try:
+            report = read_json(report_path)
+            previous = report["input_checksums"]
+            version = previous.get("version")
+            if version not in (1, 2) or report["task_id"] != inputs["task_id"]:
+                return None
+            content = _content_fingerprint(previous, legacy_task_id=report["task_id"])
+            stored = _fingerprint(previous) if version == 1 else content
+            if (report.get("input_fingerprint") != stored or content != _content_fingerprint(inputs)
+                    or report.get("source_timesteps") != source_timesteps
+                    or report.get("unprocessed_timesteps") != 0 or report.get("records", 0) < 1
+                    or report["written_timesteps"] + report["dropped_episode_tail_timesteps"] != source_timesteps
+                    or (inputs["packing"] == "whole-episodes" and report["written_timesteps"] != source_timesteps)
+                    or report.get("output_checksums") != _output_checksums(task_dir, report["records"])):
+                return None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+    return {key: value for key, value in report.items()
+            if key not in ("input_checksums", "input_fingerprint", "output_checksums")}
+
+
+def validate_export_inputs(metadata, *, bank=None, reward_module=None, reference_snapshot=None,
+                           reference_hard=None, expected_checkpoint=None):
+    """Validate replay dependencies without creating an environment or loading a policy."""
+    stored = metadata.get("maicc")
+    if stored:
+        hard = stored["reference"]["hard"]
+        if reference_hard is not None and reference_hard != hard:
+            raise ValueError(f"H5 stores {hard} hard labels; requested {reference_hard}")
+        if reward_module or reference_snapshot:
+            raise ValueError("H5 already stores reference labels and individual rewards; use its recorded provenance")
+        return dict(reference_hard=hard, checksums=dict(stored=stored))
+
+    from envs.tabx_tasks import load_task
+    from tabx_maicc_replay import validate_reference_snapshot, validate_replay_environment
+
+    missing = []
+    if bank:
+        bank = (Path(__file__).resolve().parents[1] / Path(bank).expanduser()).resolve()
+    if reward_module:
+        reward_module = Path(reward_module).expanduser().resolve()
+    for flag, path in (("--bank", bank), ("--reward-module", reward_module)):
+        if not path:
+            missing.append(f"{flag} is required")
+        elif not path.is_file():
+            missing.append(f"{flag}: {path}")
+
+    snapshot = None
+    if not reference_snapshot:
+        missing.append("--reference-snapshot is required for High probabilities")
+    else:
+        snapshot = Path(reference_snapshot).expanduser().resolve()
+        files = ["agent.th", "config.json", "manifest.json"]
+        manifest_path = snapshot / "manifest.json"
+        if manifest_path.is_file() and "critic_sha256" in read_json(manifest_path):
+            files.append("critic.th")
+        missing.extend(str(snapshot / name) for name in files if not (snapshot / name).is_file())
+    if missing:
+        raise ValueError("Missing MAICC export inputs: " + "; ".join(missing))
+
+    try:
+        _, task = load_task(bank, metadata["task_id"], metadata["task_hash"], metadata["bank_hash"])
+    except (ValueError, KeyError) as exc:
+        raise ValueError(f"{exc} ({bank})") from exc
+    hard = reference_hard or "argmax"
+    validated = validate_reference_snapshot(snapshot, task, metadata["timeout_rule"], hard,
+                                            expected_checkpoint=expected_checkpoint)
+    validate_replay_environment(metadata)
+    checksums = dict(bank_sha256=task["bank_hash"], task_sha256=task["task_hash"],
+                     reward_module_sha256=file_sha256(reward_module),
+                     reference=dict(validated[1], manifest_sha256=file_sha256(snapshot / "manifest.json")))
+    return dict(reference_hard=hard, bank=bank, reward_module=reward_module, snapshot=snapshot,
+                validated_reference=validated, checksums=checksums)
+
+
+def export_source(source, *, output_root=None, task_index=None, policy_map=None, bank=None, reward_module=None,
+                  reference_snapshot=None, reference_hard=None, record_steps=3000, packing="prefix",
+                  max_records=None, dry_run=False, verify_replay=False, inspected=None, progress=None,
+                  expected_checkpoint=None, check_dry_run=False):
+    """Inspect, verify, or convert a single H5 source through the same export path."""
+    shards, metadata, layout = inspected if inspected is not None else inspect_source(source)
+    behavior = validate_behavior_mapping(policy_map, metadata) if policy_map is not None else None
+    stored = metadata.get("maicc")
+    if stored and reference_hard is not None and reference_hard != stored["reference"]["hard"]:
+        raise ValueError(f"H5 stores {stored['reference']['hard']} hard labels; requested {reference_hard}")
+    if dry_run and not check_dry_run:
+        return coverage(shards, metadata, behavior, reference_hard=reference_hard)
+
+    from tabx_maicc_replay import individual_reward, reference_policy, replay_environment, replay_episode
+
+    if verify_replay:
+        if not bank:
+            raise ValueError("--verify-replay requires --bank")
+        env = replay_environment(metadata, bank)
+        try:
+            episode, segment = next(iter_episodes(shards, layout))
+            reward, _ = individual_reward(reward_module, env) if reward_module else (None, None)
+            replay_episode(env, episode, reward)
+            return dict(status="verified", task_id=metadata["task_id"], **segment)
+        finally:
+            env.close()
+
+    validated = validate_export_inputs(metadata, bank=bank, reward_module=reward_module,
+                                       reference_snapshot=reference_snapshot, reference_hard=reference_hard,
+                                       expected_checkpoint=expected_checkpoint)
+    if behavior is None:
+        raise ValueError("Missing MAICC fields: behavior_policy_id, policy_tag (--policy-map)")
+    if dry_run:
+        return coverage(shards, metadata, behavior, reference_hard=reference_hard)
+
+    source = Path(source).expanduser().resolve()
+    inputs = dict(version=2, schema=SCHEMA, task_id=str(metadata["task_id"]), task_index=task_index, behavior=behavior, packing=packing,
+                  record_steps=record_steps, max_records=max_records, reference_hard=validated["reference_hard"],
+                  manifest_sha256=file_sha256(source / "manifest.json") if source.is_dir() else None,
+                  shards=[dict(path=str(shard.path), sha256=shard.digest) for shard in shards], **validated["checksums"])
+    task_dir = Path(output_root) / f"task_{task_index:05d}_{metadata['task_id']}"
+    reused = _reuse_complete_report(task_dir, inputs, sum(shard.summary["steps"] for shard in shards))
+    if reused is not None:
+        return dict(reused, reused=True)
+    options = dict(record_steps=record_steps, max_records=max_records, packing=packing, progress=progress, inputs=inputs)
+    if stored:
+        return export_records(shards, metadata, layout, behavior, output_root, task_index, **options)
+
+    import torch
+    torch.set_num_threads(1)
+    env = replay_environment(metadata, validated["bank"])
+    try:
+        reward, reward_meta = individual_reward(validated["reward_module"], env)
+        reference, reference_meta = reference_policy(validated["snapshot"], env.manifest, env.rule, env=env,
+                                                     hard=validated["reference_hard"], validated=validated["validated_reference"])
+        return export_records(shards, metadata, layout, behavior, output_root, task_index,
+                              env=env, reward=reward, reference=reference,
+                              provenance=dict(individual_reward=reward_meta, reference=reference_meta), **options)
+    finally:
+        env.close()

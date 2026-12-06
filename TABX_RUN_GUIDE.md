@@ -178,6 +178,24 @@ python scripts/export_tabx_maicc_npy.py --input "$HALF_H5_DIR" \
 
 新采集可给 `scripts/collect_mappo_medium_coach_data.py` 或 `src/tabx_pipeline.py collect` 同时传入 `--maicc-reward-module` 和 `--maicc-reference-snapshot`，用 `--maicc-reference-hard` 选择硬标签来源，并使用新采集目录。跨 checkout 采集会先检查扩展版本和标签模式，采集结束后核验分片及参考权重和奖励配置。仅需切换解释器时可单独传入 `--training-python`。导出已含补充字段的 H5 时可省略 `--bank`、`--reward-module` 和 `--reference-snapshot`，硬标签模式随 H5 元数据读取。
 
+#### 批量导出 Coach 数据
+
+`--input-root` 扫描 `<rule>/<batch>/<task_id>/<版本>/<high|half>/manifest.json`。High 用自己的参考权重，Half 按原始选档 SHA-256 配对 High。只有 Half 轨迹时，从训练根目录下经 SHA-256 校验的原始选档读取 `selected.high`。批量模式自动分配 High 的策略 ID 7 和 Half 的策略 ID 9，两档的 `policy_tag` 均为 7。
+
+```bash
+python scripts/export_tabx_maicc_npy.py \
+  --input-root "$COACH_MERGED_ROOT" --output-root "$MAICC_MERGED_ROOT" \
+  --coach-run-root "$COACH_RUN_ROOT" --bank "$TASK_BANK" \
+  --reward-module "$REWARD_MODULE" --reference-hard heuristic_advanced \
+  --packing whole-episodes --workers 2
+```
+
+先追加 `--dry-run` 检查作业、配对、依赖和预计输出目录。旧 H5 的预检会校验任务库、任务内容、奖励模块路径和完整的 High 快照。含 MAICC 字段的 H5 校验已保存的字段和标签模式。预检只读，缺项会逐作业列出路径。数字任务 ID 默认用作任务索引，`--task-index-map` 接受形如 `{"1340": 12}` 的 JSON 文件。
+
+首次导出写入 `<output-root>/<rule>/<batch>/<tier>/task_XXXXX_ID/`。同一任务同一档位随后加入的版本写到该档位下的版本子目录。批次报告 `conversion_report.json` 的 `routes` 保留每个来源版本的路径。缺少路由时，导出器按有序分片 SHA-256 恢复已有路径。发现同一来源已写到两个目录，或已有目录的来源无法确认时，对应作业会列出冲突路径。
+
+`conversion_report.json` 还记录每个作业当前的输入路径、源步数、写出步数、裁剪步数和错误。修正失败原因后可重跑同一命令。H5 搬迁后，只要内容指纹和输出校验和一致，已完成作业会直接复用，批次报告标记 `reused`。缺少任务级校验和时，导出器逐条核验分片、回合坐标和 NPY 数据，并保留已核验 record 的原始来源路径。使用 `--packing whole-episodes` 完整导出时，每个成功作业的写出步数等于源步数。
+
 #### 已训练批次复选
 
 在新版仓库运行下列命令。Coach 补评和采集默认用当前仓库和 Python 加载旧权重，仍验证权重完整性、任务布局、超时规则、官方 TABX 参数和依赖版本。需要切换时可用 `--training-checkout` 指定包含 TABX 子模块的 checkout，或用 `--training-python` 指定解释器。训练续跑继续校验批次的源码指纹。修改回报、动作映射或终局语义时，应同步更新对应的 TABX 兼容版本。
