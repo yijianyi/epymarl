@@ -158,8 +158,10 @@ python scripts/collect_mappo_medium_coach_data.py \
 
 `--input` 接受单个 H5 或包含 `manifest.json` 的分片目录。先用 `--dry-run` 查看字段来源和行为权重的 SHA-256。策略映射 JSON 以这个 SHA-256 为键，每项填写 `name` 和 `policy_id`。零探索的 High 和 Half 都使用 AnyTABX 的 `policy_tag=7`，可以给 Half 分配 `policy_id=9`。导出器从同一映射生成 `behavior_mix`、`policy_id_mapping` 和策略编号数组。标签 8 由下游转换器用于掩码。High 和 Half 各用一个输出根目录。
 
+从 EPyMARL 仓库根目录执行。用 `--reward-module` 显式选择共享团队奖励模块。重放旧 H5 时，每个真实队友的 `reward_individual` 取该步的原始团队奖励，占位槽填 0。导出元数据记录 `team_shared` 和模块 SHA-256。
+
 ```bash
-REWARD_MODULE="$ANYTABX_ROOT/src/tabx/wrappers/individual_reward.py"
+REWARD_MODULE="$PWD/src/tabx_individual_reward.py"
 python scripts/export_tabx_maicc_npy.py --input "$HALF_H5_DIR" --dry-run
 python scripts/export_tabx_maicc_npy.py --input "$HALF_H5_DIR" --verify-replay \
   --bank "$TASK_BANK" --reward-module "$REWARD_MODULE"
@@ -176,21 +178,26 @@ python scripts/export_tabx_maicc_npy.py --input "$HALF_H5_DIR" \
 
 用 AnyTABX 的 `python -m generate.agent_centric_comm --record_dir <record路径> --output_root <转换目录> --mask_prob 0` 验证第一条 record 的通信字段和策略映射后，可去掉 `--max-records 1` 继续导出。同配置重跑会校验并复用已有的 record。
 
-新采集可给 `scripts/collect_mappo_medium_coach_data.py` 或 `src/tabx_pipeline.py collect` 同时传入 `--maicc-reward-module` 和 `--maicc-reference-snapshot`，用 `--maicc-reference-hard` 选择硬标签来源，并使用新采集目录。跨 checkout 采集会先检查扩展版本和标签模式，采集结束后核验分片及参考权重和奖励配置。仅需切换解释器时可单独传入 `--training-python`。导出已含补充字段的 H5 时可省略 `--bank`、`--reward-module` 和 `--reference-snapshot`，硬标签模式随 H5 元数据读取。
+新采集可给 `scripts/collect_mappo_medium_coach_data.py` 或 `src/tabx_pipeline.py collect` 同时传入 `--maicc-reward-module "$REWARD_MODULE"` 和 `--maicc-reference-snapshot`，用 `--maicc-reference-hard` 选择硬标签来源，并使用新采集目录。跨 checkout 采集会先检查扩展版本和标签模式，采集结束后核验分片及参考权重和奖励配置。仅需切换解释器时可单独传入 `--training-python`。导出已含补充字段的 H5 时可省略 `--bank`、`--reward-module` 和 `--reference-snapshot`，硬标签模式随 H5 元数据读取。
 
 #### 批量导出 Coach 数据
 
 `--input-root` 扫描 `<rule>/<batch>/<task_id>/<版本>/<high|half>/manifest.json`。High 用自己的参考权重，Half 按原始选档 SHA-256 配对 High。只有 Half 轨迹时，从训练根目录下经 SHA-256 校验的原始选档读取 `selected.high`。批量模式自动分配 High 的策略 ID 7 和 Half 的策略 ID 9，两档的 `policy_tag` 均为 7。
 
 ```bash
-python scripts/export_tabx_maicc_npy.py \
-  --input-root "$COACH_MERGED_ROOT" --output-root "$MAICC_MERGED_ROOT" \
-  --coach-run-root "$COACH_RUN_ROOT" --bank "$TASK_BANK" \
-  --reward-module "$REWARD_MODULE" --reference-hard heuristic_advanced \
-  --packing whole-episodes --workers 2
+REWARD_MODULE="$PWD/src/tabx_individual_reward.py"
+
+python "$PWD/scripts/export_tabx_maicc_npy.py" \
+  --input-root "$H5_ROOT" \
+  --output-root "$OUTPUT_ROOT" \
+  --coach-run-root "$COACH_RUN_ROOT" \
+  --bank "$TASK_BANK" \
+  --reward-module "$REWARD_MODULE" \
+  --reference-hard heuristic_advanced \
+  --packing whole-episodes --workers 2 --dry-run
 ```
 
-先追加 `--dry-run` 检查作业、配对、依赖和预计输出目录。旧 H5 的预检会校验任务库、任务内容、奖励模块路径和完整的 High 快照。含 MAICC 字段的 H5 校验已保存的字段和标签模式。预检只读，缺项会逐作业列出路径。数字任务 ID 默认用作任务索引，`--task-index-map` 接受形如 `{"1340": 12}` 的 JSON 文件。
+预检通过后去掉 `--dry-run` 正式导出。已有其他奖励口径的 NPY 时，为这次导出指定新的 `OUTPUT_ROOT`。续跑会校验奖励模块哈希和已有 record。旧 H5 的预检会校验任务库、任务内容、奖励模块路径和完整的 High 快照。含 MAICC 字段的 H5 校验已保存的字段和标签模式。预检只读，缺项会逐作业列出路径。数字任务 ID 默认用作任务索引，`--task-index-map` 接受形如 `{"1340": 12}` 的 JSON 文件。
 
 首次导出写入 `<output-root>/<rule>/<batch>/<tier>/task_XXXXX_ID/`。同一任务同一档位随后加入的版本写到该档位下的版本子目录。批次报告 `conversion_report.json` 的 `routes` 保留每个来源版本的路径。缺少路由时，导出器按有序分片 SHA-256 恢复已有路径。发现同一来源已写到两个目录，或已有目录的来源无法确认时，对应作业会列出冲突路径。
 
