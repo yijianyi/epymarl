@@ -65,9 +65,11 @@ def _verified_selection(path, expected_hash):
     return selection
 
 
-def discover_jobs(input_root):
+def discover_jobs(input_root, *, allow_empty=False):
     """Read Coach manifests at the published directory depth, in a stable order."""
     root = Path(input_root).expanduser().resolve(strict=True)
+    if not root.is_dir():
+        raise NotADirectoryError(f"Coach collection root is not a directory: {root}")
     jobs = []
     for manifest in sorted(root.glob("*/*/*/*/*/manifest.json")):
         rule, batch, task_id, version, tier = manifest.parent.relative_to(root).parts
@@ -101,7 +103,7 @@ def discover_jobs(input_root):
             error = str(exc)
         jobs.append(Job(manifest.parent, rule, batch, task_id, version, tier, metadata, selection_hash,
                         selection_path, hashes, error))
-    if not jobs:
+    if not jobs and not allow_empty:
         raise ValueError(f"No High/Half manifests found under {root}")
     return jobs
 

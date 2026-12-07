@@ -154,6 +154,23 @@ python scripts/collect_mappo_medium_coach_data.py \
 
 正式轨迹写入 `COACH_DATA_ROOT/hp/<batch>/<task>/<选档清单哈希前缀>/<high|half>/`。各档的 `manifest.json` 保存实际回报分布与胜率。重复运行会复用通过校验的分片。采集命令追加 `--verify` 可校验整个数据清单，检查实际局数是否等于 `--episodes-per-tier`，并通过下游 `EpisodeBatch` 读取每个分片。
 
+#### 导出 MAPPO Coach 任务包
+
+先预检任务 `1340`，并把输出目录设在 `overfit_good_coach` 同级。将 `OVERFIT_GOOD_COACH` 设为该目录的绝对路径，`COACH_RUN_ROOT` 指向包含 `_batches/` 和训练快照的目录，`COACH_DATA_ROOT` 指向正式采集目录。
+
+```bash
+python scripts/export_mappo_coach_packages.py \
+  --bank "$TASK_BANK" --root "$COACH_RUN_ROOT" \
+  --batch-id coach-medium-32tasks-v1 --rule hp --tasks 1340 \
+  --data-root "$COACH_DATA_ROOT" \
+  --output-root "$(dirname "$OVERFIT_GOOD_COACH")/coach-medium-32tasks-v1" \
+  --dry-run
+```
+
+预检逐档打印快照路径、步数、目标路径和 SHA-256 校验状态。如果正式采集沿用原始选档，任务 `1340` 的 High 为 `5926450` 步，Half 为 `5957195` 步。核对后去掉 `--dry-run` 并调整 `--tasks`。可追加 `--data-root "$COACH_SUPPLEMENT_ROOT"`，在同一次预检中合并正式采集和补采清单。省略 `--data-root` 时读训练批次原选档并报告空档原因。同一任务和档位有多份不同权重时，命令列出来源并在写入前退出。
+
+每档输出 `task_01340_1340/{task.json,meta.json,oracle/}`。目录编号是任务在原任务库里的位置，`task.json` 只含该任务，`oracle/` 保存 EPyMARL 的 `agent.th`、`critic.th`、`config.json` 和快照清单。预检通过后逐包原子发布。如果包内归档的快照仍在本次校验通过的同权重来源中，交换 `--data-root` 的顺序仍可复用。发现新来源时，预检报告 `update_sources`，正式运行只更新 `meta.json` 并报告 `sources_updated`。AnyTABX `generate` 需要 EPyMARL 策略加载器才能使用这些权重。
+
 #### 导出 MAICC 数据
 
 `--input` 接受单个 H5 或包含 `manifest.json` 的分片目录。先用 `--dry-run` 查看字段来源和行为权重的 SHA-256。策略映射 JSON 以这个 SHA-256 为键，每项填写 `name` 和 `policy_id`。零探索的 High 和 Half 都使用 AnyTABX 的 `policy_tag=7`，可以给 Half 分配 `policy_id=9`。导出器从同一映射生成 `behavior_mix`、`policy_id_mapping` 和策略编号数组。标签 8 由下游转换器用于掩码。High 和 Half 各用一个输出根目录。

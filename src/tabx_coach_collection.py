@@ -35,6 +35,40 @@ def read_coach_selection(directory, batch, task, official):
     return path, hashlib.sha256(data).hexdigest(), selection
 
 
+def resolve_coach_snapshot(root, item, selection, tier):
+    """Resolve a selected checkpoint against its sealed training inventory."""
+    task_identity = {key: selection[key] for key in ("task_id", "task_hash", "bank_hash")}
+    run_dir = resolve_under(root, item["run"])
+    snapshot = resolve_under(root, item["snapshot"])
+    inventory = read_training_completion(run_dir)
+    if inventory is None:
+        raise FileNotFoundError(f"{tier} coach has no training completion manifest: {run_dir / 'training_complete.json'}")
+    if inventory[1] != item["training_complete_sha256"]:
+        raise ValueError(f"{tier} coach training completion fingerprint mismatch: {run_dir}")
+    complete, _, run = inventory
+    for key, value in dict(task_identity, timeout_rule=selection["rule"], batch_id=selection["batch_id"],
+                           run_id=item["run_id"], train_seed=item["train_seed"], group=item["group"]).items():
+        if run.get(key) != value:
+            raise ValueError(f"{tier} coach run identity mismatch for {key}: {run_dir}")
+    entry = next((entry for entry in complete["checkpoints"] if entry["t_env"] == item["t_env"]), None)
+    if (entry is None or snapshot != sealed_snapshot_path(run_dir, entry)
+            or entry["manifest_sha256"] != item["snapshot_manifest_sha256"]
+            or entry["agent_sha256"] != item["checkpoint_hash"]):
+        raise ValueError(f"{tier} coach does not match its sealed checkpoint: {snapshot}")
+    saved = sealed_snapshot_manifest(snapshot, entry, complete)
+    if (saved.get("critic_sha256") != item["critic_sha256"]
+            or saved.get("layout_version") != selection["layout_version"]
+            or saved.get("simulator_contract") != selection["simulator_contract"]):
+        raise ValueError(f"{tier} coach snapshot metadata differs from its selection: {snapshot}")
+    config_path = snapshot / "config.json"
+    if file_sha256(config_path) != saved["config_sha256"]:
+        raise ValueError(f"{tier} coach snapshot config checksum mismatch: {snapshot}")
+    limits = read_json(config_path)["env_args"]
+    if (limits["max_episode_steps"], limits["timeout_rule"]) != (selection["episode_limit"], selection["rule"]):
+        raise ValueError(f"{tier} coach snapshot rules differ from its selection: {snapshot}")
+    return snapshot, run
+
+
 def load_coach_tiers(root, directory, batch, task, official):
     path, digest, selection = read_coach_selection(directory, batch, task, official)
     selected = selection["selected"]
@@ -46,36 +80,12 @@ def load_coach_tiers(root, directory, batch, task, official):
     for tier, item in selected.items():
         if item is None:
             continue
-        run_dir = resolve_under(root, item["run"])
-        snapshot = resolve_under(root, item["snapshot"])
-        inventory = read_training_completion(run_dir)
-        if inventory is None or inventory[1] != item["training_complete_sha256"]:
-            raise ValueError(f"{tier} coach training completion fingerprint mismatch: {run_dir}")
-        complete, completion_hash, run = inventory
-        for key, value in dict(task_identity, timeout_rule=batch["rule"], batch_id=batch["batch_id"],
-                               run_id=item["run_id"], train_seed=item["train_seed"], group=item["group"]).items():
-            if run.get(key) != value:
-                raise ValueError(f"{tier} coach run identity mismatch for {key}: {run_dir}")
-        entry = next((entry for entry in complete["checkpoints"] if entry["t_env"] == item["t_env"]), None)
-        if (entry is None or snapshot != sealed_snapshot_path(run_dir, entry)
-                or entry["manifest_sha256"] != item["snapshot_manifest_sha256"]
-                or entry["agent_sha256"] != item["checkpoint_hash"]):
-            raise ValueError(f"{tier} coach does not match its sealed checkpoint: {snapshot}")
-        saved = sealed_snapshot_manifest(snapshot, entry, complete)
-        if (saved.get("critic_sha256") != item["critic_sha256"]
-                or saved.get("layout_version") != selection["layout_version"]
-                or saved.get("simulator_contract") != selection["simulator_contract"]):
-            raise ValueError(f"{tier} coach snapshot metadata differs from its selection: {snapshot}")
-        config_path = snapshot / "config.json"
-        if file_sha256(config_path) != saved["config_sha256"]:
-            raise ValueError(f"{tier} coach snapshot config checksum mismatch: {snapshot}")
-        limits = read_json(config_path)["env_args"]
-        if (limits["max_episode_steps"], limits["timeout_rule"]) != (selection["episode_limit"], selection["rule"]):
-            raise ValueError(f"{tier} coach snapshot rules differ from its selection: {snapshot}")
+        snapshot, run = resolve_coach_snapshot(root, item, selection, tier)
         metadata = dict(task_identity, timeout_rule=batch["rule"], tier=tier, run_id=item["run_id"],
                         group=item["group"], train_seed=item["train_seed"], checkpoint_hash=item["checkpoint_hash"],
                         tiers_hash=digest, coach_selection_sha256=digest, coach_selection=source_path,
-                        training_complete_sha256=completion_hash, snapshot_manifest_sha256=entry["manifest_sha256"],
+                        training_complete_sha256=item["training_complete_sha256"],
+                        snapshot_manifest_sha256=item["snapshot_manifest_sha256"],
                         episode_limit=selection["episode_limit"], action_selection="greedy",
                         evaluation_epsilon=0.0, seed_protocol=SEED_PROTOCOL, collection_phase="coach_collect",
                         provenance=run["provenance"], native_shape=run["native_shape"], official_tabx=official,
